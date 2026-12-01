@@ -36,7 +36,8 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            corner_on, corner_spec, corner_widgets, note_corner,
                            corner_linked, set_corner_linked, corner_side_key,
                            cut_angle, STROKE_WIDTH_KEY, SCALE_KEY, EXPORT_FILTER,
-                           enabled, stroke_width, scale, height_scale, migrate_path, interpolate_layer,
+                           enabled, plain_fill, set_plain_fill, stroke_width, scale, height_scale,
+                           migrate_path, interpolate_layer,
                            convert_glyph, layer_state, LAYER_ITALIC_KEY,
                            expand_layer, generated, undo_disabled,
                            cleanup_legacy_layer, glyph_enabled, GLYPH_KEY, set_glyph_enabled,
@@ -106,8 +107,8 @@ def _inspector_via_callback():
         return False
 PREPARE_LAYER_CALLBACK = 'GSPrepareLayerCallback'
 STEM_THICKNESS_OUTLINE_REQUEST = 'com.codex.VariableStroke.stemThicknessOutlineRequest'
-PANEL_SIZE = (600, 105)
-TAB_TOP = 32  # the tab row, below the stroke row
+PANEL_SIZE = (600, 129)
+TAB_TOP = 56  # the tab row, below the stroke row and the path fill row
 # Virtual node modes in the panel: smooth, step, a step whose two widths reach
 # to the path's ends, and a section scaled between two handles.
 VIRTUAL_MODE_TITLES = (('continuous', 'Smooth', '連続'), ('step', 'Step', '段差'),
@@ -1013,8 +1014,8 @@ def _layer_shape(layer):
     try:
         state = glyph_enabled(layer.parent)
         return (objc.pyobjc_id(layer), state,
-                tuple((objc.pyobjc_id(path), len(path.nodes), enabled(path))
-                      for path in layer.paths))
+                tuple((objc.pyobjc_id(path), len(path.nodes), enabled(path),
+                       plain_fill(path)) for path in layer.paths))
     except Exception:
         return None
 
@@ -1851,6 +1852,17 @@ class VariableStrokeTool(SelectTool):
         group.settings = ImageButton((width_px - 23, 5, 17, 17), imageNamed='NSActionTemplate',
                                      bordered=False, callback=self.showSettingsFromInspector_)
         group.divider = HorizontalLine((6, 28, -6, 1))
+        group.pathLabel = TextBox((6, 36, 36, 14), _loc('Path', 'パス'), sizeStyle='small')
+        group.pathKind = SegmentedButton((42, 32, 120, 20),
+                                         [{'title': _loc('Stroke', '線')},
+                                          {'title': _loc('Fill', '塗り')}],
+                                         callback=self.pathKindFromInspector_,
+                                         sizeStyle='small')
+        group.pathKind.getNSSegmentedButton().setToolTip_(_loc(
+            'Draw the selected paths filled, as authored, instead of as strokes. '
+            'The same path in every master follows. Stroke settings are kept.',
+            '選択したパスを、描いた形のまま塗ります。ストロークの輪郭は作りません。'
+            '同じ形のパスは全マスターで揃います。ストロークの設定は残ります。'))
         group.sampleStatus = TextBox((6, TAB_TOP+6, -6, 20), '', sizeStyle='small')
 
         node = group.nodeTab = Group((0, TAB_TOP, -0, 72))
@@ -2804,6 +2816,9 @@ class VariableStrokeTool(SelectTool):
         paths = self._target_paths(layer, selected) if layer is not None else []
         active = bool(layer) and glyph_enabled(layer.parent)
         editable = bool(paths) and active
+        # A path shown as a fill has nothing for the stroke fields to edit.
+        if paths and all(plain_fill(path) for path in paths):
+            editable = False
         tab = self._tab
         # Only the stroke row and the visible tab are read and compared.
         if not editable:
@@ -2862,9 +2877,10 @@ class VariableStrokeTool(SelectTool):
                            (_SELECTED_HOLE[0],) + tuple(
                                tuple(sorted((_hole_values(path) or {}).items()))
                                for path in paths if self._hole_path == path))
-        selected_targets = any(enabled(path) for path in
-                               self._selected_paths(layer, selected)) if layer else False
-        ui_state = (tab, stroke, details, selected_targets,
+        selected_paths = self._selected_paths(layer, selected) if layer else []
+        selected_targets = any(enabled(path) for path in selected_paths)
+        path_kinds = tuple(plain_fill(path) for path in selected_paths)
+        ui_state = (tab, stroke, details, selected_targets, path_kinds,
                     self._sampling, self._sample_error)
         if ui_state == self._last_ui_state:
             return
@@ -2873,6 +2889,7 @@ class VariableStrokeTool(SelectTool):
         self._updating_ui = True
         try:
             self._show_stroke_row(group, layer, active, editable, stroke)
+            self._show_path_kind(group, active, path_kinds)
             if tab == 'virtual':
                 self._show_virtual_tab(group.virtualTab, editable, virtual_spec)
             elif tab == 'node':
@@ -2887,6 +2904,17 @@ class VariableStrokeTool(SelectTool):
                            for name, field in self._fields.items()}
         finally:
             self._updating_ui = False
+
+    @objc.python_method
+    def _show_path_kind(self, group, active, kinds):
+        """Stroke / Fill for the selected paths. No selection, or a mix, selects neither."""
+        group.pathKind.enable(bool(active and kinds))
+        if active and kinds and all(kinds):
+            group.pathKind.set(1)
+        elif active and kinds and not any(kinds):
+            group.pathKind.set(0)
+        else:
+            group.pathKind.getNSSegmentedButton().setSelectedSegment_(-1)
 
     @objc.python_method
     def _show_stroke_row(self, group, layer, active, editable, stroke):
@@ -3135,6 +3163,35 @@ class VariableStrokeTool(SelectTool):
                  '菱形を辺に沿ってドラッグ、穴をクリックでオフ') if values is not None else
             _loc('Click a highlighted hole to join and round it',
                  'ハイライトされた穴をクリックで合成して角丸'))
+
+    def pathKindFromInspector_(self, sender):
+        if self._updating_ui:
+            return
+        choice = sender.get()
+        if choice not in (0, 1):
+            return
+        layer = self._layer()
+        if layer is None or not glyph_enabled(layer.parent):
+            return
+        plain = choice == 1
+        changed = False
+        for path in self._selected_paths(layer):
+            for other_layer, other in self._virtual_siblings(path):
+                other_layer.beginChanges()
+                try:
+                    did = set_plain_fill(other, plain)
+                finally:
+                    other_layer.endChanges()
+                if not did:
+                    continue
+                _invalidate(other_layer, [other])
+                changed = True
+        if not changed:
+            return
+        forget_interpolations()
+        self._last_ui_state = None
+        self._refresh_ui()
+        self._redraw()
 
     def toggleStroke_(self, sender):
         layer = self._layer()

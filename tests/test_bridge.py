@@ -2063,6 +2063,74 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(bridge.enabled(new))
         self.assertFalse(bridge.normalize_layer(layer, False))
 
+    def test_plain_fill_stays_filled_while_the_glyph_is_on(self):
+        stroke = Path([Node(0, 0), Node(100, 0)])
+        blob = Path([Node(0, 0), Node(40, 0), Node(40, 40)], True)
+        stroke.attributes.clear()
+        blob.attributes.clear()
+        blob.attributes[bridge.STROKE_WIDTH_KEY] = 80
+        layer = Layer([stroke, blob])
+        glyph = types.SimpleNamespace(userData={}, layers=[layer])
+        bridge.set_glyph_enabled(glyph, True)
+        self.assertTrue(bridge.enabled(blob))
+        self.assertTrue(bridge.set_plain_fill(blob, True))
+        self.assertTrue(bridge.plain_fill(blob))
+        self.assertFalse(bridge.enabled(blob))
+        self.assertTrue(bridge.flag(blob.attributes.get('fill')))
+        self.assertEqual(blob.attributes[bridge.STROKE_WIDTH_KEY], 80)
+        self.assertFalse(bridge.normalize_layer(layer, True))
+        self.assertTrue(bridge.plain_fill(blob))
+        self.assertEqual(bridge.expand_layer(layer, glyph_on=True), 1)
+        self.assertIn(blob, layer.paths)
+        self.assertNotIn(stroke, layer.paths)
+        self.assertTrue(bridge.set_plain_fill(blob, False))
+        self.assertFalse(bridge.plain_fill(blob))
+        self.assertTrue(bridge.enabled(blob))
+        self.assertFalse(bridge.flag(blob.attributes.get('fill')))
+        self.assertEqual(blob.attributes[bridge.STROKE_WIDTH_KEY], 80)
+        self.assertFalse(bridge.set_plain_fill(blob, False))
+
+    def test_plain_fill_survives_switching_the_glyph_off(self):
+        stroke = Path([Node(0, 0), Node(100, 0)])
+        blob = Path([Node(0, 0), Node(40, 0), Node(40, 40)], True)
+        for path in (stroke, blob):
+            path.attributes.clear()
+        layer = Layer([stroke, blob])
+        glyph = types.SimpleNamespace(userData={}, layers=[layer])
+        bridge.set_glyph_enabled(glyph, True)
+        bridge.set_plain_fill(blob, True)
+        bridge.set_glyph_enabled(glyph, False)
+        self.assertTrue(bridge.plain_fill(blob))
+        self.assertTrue(bridge.flag(blob.attributes.get('fill')))
+        self.assertFalse(bridge.enabled(stroke))
+        bridge.set_glyph_enabled(glyph, True)
+        self.assertTrue(bridge.plain_fill(blob))
+        self.assertFalse(bridge.enabled(blob))
+        self.assertTrue(bridge.enabled(stroke))
+
+    def test_interpolated_fill_follows_the_nearest_master(self):
+        def master(fill):
+            path = Path([Node(0, 0), Node(30, 0), Node(30, 30)], True)
+            if fill:
+                path.attributes[bridge.PLAIN_FILL_KEY] = True
+                path.attributes[bridge.PATH_KEY] = False
+                path.attributes['fill'] = True
+            return Layer([path])
+        glyph = types.SimpleNamespace(
+            layers={'a': master(True), 'b': master(False)},
+            userData={bridge.GLYPH_KEY: True})
+        target = master(False)
+        target.paths[0].attributes.clear()
+        bridge.interpolate_layer(target, glyph, {'a': 0.8, 'b': 0.2})
+        self.assertTrue(bridge.plain_fill(target.paths[0]))
+        self.assertEqual(bridge.expand_layer(target, glyph_on=True), 0)
+        self.assertEqual(len(target.paths), 1)
+        target = master(False)
+        target.paths[0].attributes.clear()
+        bridge.interpolate_layer(target, glyph, {'a': 0.2, 'b': 0.8})
+        self.assertFalse(bridge.plain_fill(target.paths[0]))
+        self.assertTrue(bridge.enabled(target.paths[0]))
+
     def test_paths_follow_master_default_until_overridden(self):
         master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 80})
         path = Path([Node(0, 0), Node(100, 0)])

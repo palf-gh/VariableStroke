@@ -135,13 +135,15 @@ GENERATED_KEY = 'com.codex.VariableStroke.generated'  # legacy in-layer outlines
 OUTLINE_KEY = 'com.codex.VariableStroke.outline'
 BLEND_KEY = 'com.codex.VariableStroke.blend'  # instance path: its blended outline in _BLENDS
 ORIGINAL_FILL_KEY = 'com.codex.VariableStroke.originalFill'
+# This path is drawn filled, as authored, while the rest of the glyph is stroked.
+PLAIN_FILL_KEY = 'com.codex.VariableStroke.plainFill'
 # Keys written by an earlier build that stored outlines in the layer itself.
 LEGACY_KEYS = ('com.codex.VariableStroke.id', 'com.codex.VariableStroke.signature')
 LEGACY_HAIRLINE_KEY = 'com.codex.VariableStroke.hairline'
 
 
 # Path attributes that define the stroke (copied onto interpolated layers).
-_STROKE_ATTRIBUTES = (PATH_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
+_STROKE_ATTRIBUTES = (PATH_KEY, PLAIN_FILL_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
                       CAP_END_ANGLE_KEY, CAP_START_CURVE_KEY, CAP_END_CURVE_KEY,
                       CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY, PROFILE_KEY,
                       CROSSING_HOLES_KEY) + tuple(CAP_TANGENT_KEYS.values())
@@ -283,6 +285,46 @@ def has_live_corners(items):
 
 def enabled(path):
     return flag(path.attributes.get(PATH_KEY))
+
+
+def plain_fill(path):
+    """True when this path is drawn filled, and not as a stroke."""
+    try:
+        return flag(path.attributes.get(PLAIN_FILL_KEY))
+    except AttributeError:
+        return False
+
+
+def set_plain_fill(path, plain):
+    """Draw `path` as a fill, or as a stroke again.
+
+    Widths and caps stay, so switching back restores the stroke. A path that
+    is not a centreline cannot become a stroke. Returns True when it changed.
+    """
+    try:
+        attributes = path.attributes
+    except AttributeError:
+        return False
+    plain = bool(plain)
+    if not plain and not _is_centerline(path):
+        return False
+    if plain:
+        unchanged = (plain_fill(path) and not enabled(path) and
+                     flag(attributes.get('fill', False)))
+    else:
+        unchanged = (not plain_fill(path) and enabled(path) and
+                     not flag(attributes.get('fill', True)))
+    if unchanged:
+        return False
+    if plain:
+        attributes[PLAIN_FILL_KEY] = True
+        attributes[PATH_KEY] = False
+        attributes['fill'] = True
+    else:
+        _pop(attributes, PLAIN_FILL_KEY)
+        attributes[PATH_KEY] = True
+        attributes['fill'] = False
+    return True
 
 
 def generated(path):
@@ -3379,6 +3421,13 @@ def normalize_layer(layer, state):
     """
     changed = False
     for path in layer.paths:
+        # A path marked as a fill stays one, whichever way the glyph is switched.
+        if plain_fill(path):
+            if enabled(path) or not flag(path.attributes.get('fill', False)):
+                path.attributes[PATH_KEY] = False
+                path.attributes['fill'] = True
+                changed = True
+            continue
         if not state:
             if enabled(path):
                 # Keep widths and caps so switching back ON restores the stroke.
@@ -3441,7 +3490,8 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
         return []
     plan = []
     for path in [shape for shape in list(layer.shapes) if isinstance(shape, GSPath)]:
-        if generated(path) or is_outline(path) or not (glyph_on or enabled(path)):
+        if generated(path) or is_outline(path) or plain_fill(path) or \
+                not (glyph_on or enabled(path)):
             continue
         with PROFILE.section('read nodes (prepare)'):
             items = path_nodes(path)  # read once for the check and the outline
@@ -3479,6 +3529,7 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
 
     `glyph_on` is the glyph's ON/OFF state when known; it wins over the per-path
     flag, so new paths count at once and pasted paths in an OFF glyph do not.
+    A path marked as a plain fill stays in the layer either way.
     `defaults` (StrokeDefaults) carries the master's default width/height and
     italic angle; pass it when the layer is a detached copy that cannot find its
     master.
@@ -3913,6 +3964,7 @@ def _source_record(glyph, layer_id, glyph_key=None):
             attributes = path.attributes
             paths.append({
                 'path': path, 'count': len(path.nodes), 'enabled': enabled(path),
+                'plain_fill': plain_fill(path),
                 'attributes': {name: attributes[name] for name in _STROKE_ATTRIBUTES
                                if attributes.get(name) is not None},
                 'cap_curves': (cap_curve_of(path, False), cap_curve_of(path, True)),
@@ -4030,6 +4082,14 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
                   if index < len(record['paths']) and
                   record['paths'][index]['count'] == len(path.nodes)]
         if len(others) != len(sources):
+            continue
+        # A fill in the nearest master stays a fill here. The others are strokes.
+        nearest = max(others, key=lambda item: item[2])[1]
+        if nearest.get('plain_fill'):
+            path.attributes[PLAIN_FILL_KEY] = True
+            path.attributes[PATH_KEY] = False
+            path.attributes['fill'] = True
+            _pop(path.attributes, BLEND_KEY)
             continue
         # Settings that switch (cap shapes, a cap curve on or off) come from the
         # source the layer is nearest to.

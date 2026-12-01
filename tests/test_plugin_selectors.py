@@ -97,6 +97,7 @@ class SelectorTests(unittest.TestCase):
             def _layer(self): return None
             def _virtual_current(self, layer): return None, None
             def _show_stroke_row(self, *args): pass
+            def _show_path_kind(self, *args): pass
             def _show_virtual_tab(self, *args): self.called.append(('virtual', len(args)))
             def _show_node_tab(self, *args): self.called.append(('node', len(args)))
             def _show_caps_tab(self, *args): self.called.append(('caps', len(args)))
@@ -419,7 +420,8 @@ class SelectorTests(unittest.TestCase):
     def test_panel_has_distinct_on_off_controls(self):
         source = PLUGIN.read_text()
         self.assertIn('InspectorGroup(', source)
-        self.assertIn('PANEL_SIZE = (600, 105)', source)
+        self.assertIn('PANEL_SIZE = (600, 129)', source)
+        self.assertIn('group.pathKind = SegmentedButton(', source)
         for control in ('radiusLink', 'tensionLink', 'ratioLink'):
             self.assertIn('corner.' + control + ' = ImageButton(', source)
         self.assertIn('setTranslatesAutoresizingMaskIntoConstraints_(False)', source)
