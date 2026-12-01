@@ -464,6 +464,7 @@ class VirtualModeHelperTests(unittest.TestCase):
     def setUp(self):
         module = ast.parse(PLUGIN.read_text())
         wanted = ('_virtual_handle_ends', '_moved_section', '_set_virtual_mode',
+                  '_virtual_at_home', '_reset_virtual_position',
                   '_SEGMENT_KEYS', '_END_KEYS')
         body = [node for node in module.body
                 if (isinstance(node, ast.FunctionDef) and node.name in wanted) or
@@ -507,6 +508,34 @@ class VirtualModeHelperTests(unittest.TestCase):
         self.assertEqual((changed['endSegment'], changed['endT']), (1, 0.4))
         changed = moved(spec, (1, 0.1), (1, 0.4))
         self.assertNotIn('anchorStart', changed)
+
+    def test_reset_puts_a_shifted_node_back_at_mid_segment(self):
+        home = self.namespace['_virtual_at_home']
+        reset = self.namespace['_reset_virtual_position']
+        spec = {'segment': 2, 't': 0.18, 'mode': 'step',
+                'before': {'left': 80.0, 'right': 40.0},
+                'after': {'left': 120.0, 'right': 90.0}, 'direction': 'vertical'}
+        self.assertFalse(home(spec))
+        changed = reset(spec)
+        self.assertTrue(home(changed))
+        self.assertEqual(changed['t'], 0.5)
+        self.assertEqual(changed['segment'], 2)
+        self.assertEqual(changed['before'], spec['before'])
+        self.assertEqual(changed['direction'], 'vertical')
+        self.assertEqual(spec['t'], 0.18)
+
+    def test_reset_brings_a_section_end_back_onto_its_segment(self):
+        home = self.namespace['_virtual_at_home']
+        reset = self.namespace['_reset_virtual_position']
+        spec = {'segment': 1, 't': 0.2, 'mode': 'section', 'endSegment': 3, 'endT': 0.4,
+                'endAnchorStart': 'far', 'endAnchorEnd': 'further', 'anchorStart': 'near'}
+        changed = reset(spec)
+        self.assertTrue(home(changed))
+        self.assertEqual((changed['endSegment'], changed['endT']), (1, 0.75))
+        self.assertEqual(changed['anchorStart'], 'near')
+        self.assertNotIn('endAnchorStart', changed)
+        self.assertNotIn('endAnchorEnd', changed)
+        self.assertFalse(home({'segment': 1, 't': 0.5, 'mode': 'section'}))
 
 
 class ElementStringTests(unittest.TestCase):

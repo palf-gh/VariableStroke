@@ -1163,6 +1163,38 @@ def _moved_section(spec, start, end):
     return changed
 
 
+def _virtual_at_home(spec):
+    """True when a virtual node already sits at the middle of its segment."""
+    if abs(float(spec['t']) - 0.5) > 1e-9:
+        return False
+    if spec.get('mode') != 'section':
+        return True
+    try:
+        return (int(spec['endSegment']) == int(spec['segment']) and
+                abs(float(spec['endT']) - 0.75) < 1e-9)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _reset_virtual_position(spec):
+    """Put a dragged virtual node back at the middle of its segment.
+
+    A section's far end returns a quarter of that same segment further on.
+    Anchors that still name the segment it was dragged onto are dropped, so
+    they bind again where it lands. Width, side and direction stay."""
+    changed = dict(spec)
+    segment = spec['segment']
+    changed['t'] = 0.5
+    if spec.get('mode') != 'section':
+        return changed
+    if spec.get('endSegment') != segment:
+        changed.pop('endAnchorStart', None)
+        changed.pop('endAnchorEnd', None)
+    changed['endSegment'] = segment
+    changed['endT'] = 0.75
+    return changed
+
+
 def _set_virtual_mode(path, spec):
     """Fit a virtual node to the mode just set on it: a new section ends a
     quarter of the segment further on (or before its node, near the end)."""
@@ -2022,11 +2054,13 @@ class VariableStrokeTool(SelectTool):
                              callback=self.virtualAddFromInspector_, sizeStyle='small')
         virtual.delete = Button((65, 0, 55, 20), _loc('Delete', '削除'),
                                 callback=self.virtualDeleteFromInspector_, sizeStyle='small')
-        virtual.mode = SegmentedButton((126, 0, 210, 20),
+        virtual.reset = ImageButton((126, 1, 18, 18), imageNamed='NSRefreshTemplate',
+                                    callback=self.virtualResetFromInspector_)
+        virtual.mode = SegmentedButton((148, 0, 210, 20),
                                        [{'title': _loc(english, japanese)}
                                         for _, english, japanese in VIRTUAL_MODE_TITLES],
                                        callback=self.virtualModeFromInspector_, sizeStyle='small')
-        virtual.side = SegmentedButton((340, 0, 130, 20),
+        virtual.side = SegmentedButton((362, 0, 108, 20),
                                        [{'title': _loc('Left', '左')},
                                         {'title': _loc('Right', '右')},
                                         {'title': _loc('Both', '両方')}],
@@ -2064,6 +2098,11 @@ class VariableStrokeTool(SelectTool):
 
         group.widthReset.getNSButton().setToolTip_(
             _loc('Follow the master default width and height', 'マスターの既定の幅・高さに戻す'))
+        virtual.reset.getNSButton().setToolTip_(_loc(
+            'Put this virtual node back at the middle of its segment. A section end returns '
+            'a quarter of the segment further on. Width and direction stay.',
+            'ずらした仮想ノードを、そのセグメントの中央に戻します。区間の先側はセグメントの'
+            '4分の1先に戻ります。太さと方向はそのままです。'))
         group.settings.getNSButton().setToolTip_(
             _loc('Variable Stroke Settings…', '可変ストローク設定…'))
         group.eyedropper.getNSButton().setToolTip_(
@@ -2472,6 +2511,28 @@ class VariableStrokeTool(SelectTool):
             for layer, _ in reversed(siblings):
                 layer.endChanges()
         self._virtual_selected = None
+        self._last_ui_state = None
+        self._refresh_ui()
+        self._redraw()
+
+    def virtualResetFromInspector_(self, sender):
+        path, spec = self._virtual_current()
+        if spec is None or _virtual_at_home(spec):
+            return
+        siblings = [(layer, other) for layer, other in self._virtual_siblings(path)
+                    if any(item['id'] == spec['id'] for item in virtual_nodes(other))]
+        for layer, _ in siblings:
+            layer.beginChanges()
+        try:
+            for layer, other in siblings:
+                match = next(item for item in virtual_nodes(other) if item['id'] == spec['id'])
+                if _virtual_at_home(match):
+                    continue
+                if self._virtual_change(other, _reset_virtual_position(match)):
+                    _invalidate(layer, [other])
+        finally:
+            for layer, _ in reversed(siblings):
+                layer.endChanges()
         self._last_ui_state = None
         self._refresh_ui()
         self._redraw()
@@ -3065,6 +3126,7 @@ class VariableStrokeTool(SelectTool):
         tab.add.enable(editable)
         tab.add.setTitle(_loc('Cancel', '中止') if self._virtual_adding else _loc('Add', '追加'))
         tab.delete.enable(selected)
+        tab.reset.enable(selected and not _virtual_at_home(spec))
         for control in (tab.mode, tab.side, tab.link, tab.direction):
             control.enable(selected)
         tab.message.set(self._virtual_error or
