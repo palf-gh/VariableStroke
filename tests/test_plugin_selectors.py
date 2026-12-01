@@ -417,6 +417,12 @@ class SelectorTests(unittest.TestCase):
         # Passing through a field (focus only) must not apply anything.
         self.assertIn("if commit and str(text) == self._shown.get(name):", source)
 
+    def test_flip_forwards_the_layer_block_without_pyobjc(self):
+        source = PLUGIN.read_text()
+        self.assertIn("b'transform:checkForSelection:doComponent:'", source)
+        self.assertNotIn('original(self, transform, check, callback)', source)
+        self.assertIn('layer_pointer(callback)', source)
+
     def test_panel_has_distinct_on_off_controls(self):
         source = PLUGIN.read_text()
         self.assertIn('InspectorGroup(', source)

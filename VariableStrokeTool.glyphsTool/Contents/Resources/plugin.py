@@ -332,29 +332,54 @@ def _hook_transform():
     # -[GSLayer transform:checkForSelection:doComponent:], then reverse any
     # path whose direction changed.
     layer = objc.lookUpClass('GSLayer')
-    original = layer.instanceMethodForSelector_(b'transform:checkForSelection:doComponent:')
+    layer_name = b'transform:checkForSelection:doComponent:'
+    # v36@0:8@16B24@?28. The last argument is a block. PyObjC refuses to hand a
+    # block back to Glyphs unless it can read the block's signature, and that
+    # aborts the flip before any node moves.
+    layer_signature = layer.instanceMethodForSelector_(layer_name).signature
+    libobjc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+    for function_name in ('objc_getClass', 'sel_registerName',
+                          'class_getInstanceMethod', 'method_getImplementation'):
+        getattr(libobjc, function_name).restype = ctypes.c_void_p
+    libobjc.objc_getClass.argtypes = [ctypes.c_char_p]
+    libobjc.sel_registerName.argtypes = [ctypes.c_char_p]
+    libobjc.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libobjc.method_getImplementation.argtypes = [ctypes.c_void_p]
+    layer_class = libobjc.objc_getClass(b'GSLayer')
+    layer_sel = libobjc.sel_registerName(layer_name)
+    layer_method = (libobjc.class_getInstanceMethod(layer_class, layer_sel)
+                    if layer_class else None)
+    if layer_method:
+        layer_call = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_bool, ctypes.c_void_p)(
+                libobjc.method_getImplementation(layer_method))
 
-    def layer_transform(self, transform, check, callback, original=original):
-        original(self, transform, check, callback)
-        try:
-            matrix = matrix_of(transform)
-            for path in self.paths:
-                if not enabled(path):
-                    continue
-                if check:
-                    chosen = [node for node in path.nodes if node.selected]
-                    if not chosen:
+        def layer_pointer(value):
+            return 0 if value is None else objc.pyobjc_id(value)
+
+        def layer_transform(self, transform, check, callback, call=layer_call,
+                            cmd=layer_sel):
+            call(layer_pointer(self), cmd, layer_pointer(transform), bool(check),
+                 layer_pointer(callback))
+            try:
+                matrix = matrix_of(transform)
+                for path in self.paths:
+                    if not enabled(path):
                         continue
-                    transform_stroke_data(path, matrix, chosen)
-                else:
-                    transform_stroke_data(path, matrix)
-        except Exception:
-            print(traceback.format_exc())
+                    if check:
+                        chosen = [node for node in path.nodes if node.selected]
+                        if not chosen:
+                            continue
+                        transform_stroke_data(path, matrix, chosen)
+                    else:
+                        transform_stroke_data(path, matrix)
+            except Exception:
+                print(traceback.format_exc())
 
-    objc.classAddMethod(layer, b'transform:checkForSelection:doComponent:',
-                        objc.selector(layer_transform,
-                                      selector=b'transform:checkForSelection:doComponent:',
-                                      signature=original.signature))
+        objc.classAddMethod(layer, layer_name,
+                            objc.selector(layer_transform, selector=layer_name,
+                                          signature=layer_signature))
     path_reverse = cls.instanceMethodForSelector_(b'reverse')
 
     def reverse_path(self, path_reverse=path_reverse):
