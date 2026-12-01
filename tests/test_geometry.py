@@ -973,6 +973,22 @@ class GeometryTests(unittest.TestCase):
                     self.assertAlmostEqual(out[0]*into[1] - out[1]*into[0], 0.0, places=6)
                     self.assertGreater(out[0]*into[0] + out[1]*into[1], 0.0)
 
+    def test_short_segment_inside_a_corner_keeps_the_stem_parallel(self):
+        # ら: a stem, then a horizontal only 7 units long, then the hook. The
+        # short piece's inner offset lies inside the stem. The stem's edge has
+        # to stay parallel to the centreline; it must not be pulled across to
+        # the short piece, and that piece must not run back on itself.
+        nib = (165, 140, 0)
+        segments = [('line', ((312, 645), (229, 242)), nib, nib),
+                    ('line', ((229, 242), (236, 242)), nib, nib),
+                    ('cubic', ((236, 242), (328, 319), (443, 357), (527, 357)), nib, nib)]
+        contour = outline_curves(segments, cap_start='horizontal', cap_end='flat')[0]
+        stem, short = contour[0][1], contour[1][1]
+        edge, centre = unit(sub(stem[1], stem[0])), unit(sub((229, 242), (312, 645)))
+        self.assertGreater(edge[0]*centre[0] + edge[1]*centre[1], 0.999)
+        self.assertGreater(stem[1][1], 360)  # trimmed where the hook's edge meets it
+        self.assertLess(length(sub(short[-1], short[0])), 1.0)
+
     def test_sharp_miter_reaches_its_crossing_and_keeps_the_stroke_centred(self):
         # A line meeting a curve at a sharp angle: both edges go straight on to
         # their crossing, so near the corner the centerline stays in the middle.

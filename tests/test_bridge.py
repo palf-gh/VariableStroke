@@ -127,6 +127,203 @@ class BridgeTests(unittest.TestCase):
                           for item in bridge.cap_tangent_controls(path)},
                          {(True, 'left'), (True, 'right')})
 
+    def test_cap_handle_shifts_freely_and_leaves_the_corner(self):
+        path = self.falling_stroke()
+        path.attributes[bridge.CAP_END_KEY] = 'vertical'
+        before = self.cap_controls(path)
+        self.assertIn((True, 'right'), before)
+        widget = before[(True, 'right')]
+        kinds = [[kind for kind, _ in contour] for contour in bridge.curves_for_path(path)]
+        path.nodes[-1].userData[bridge.CAP_HANDLE_KEYS['right']] = [12, -7]
+        after = self.cap_controls(path)[(True, 'right')]
+        self.assertAlmostEqual(after['corner'][0], widget['corner'][0])
+        self.assertAlmostEqual(after['corner'][1], widget['corner'][1])
+        self.assertAlmostEqual(after['control'][0], widget['control'][0] + 12, places=4)
+        self.assertAlmostEqual(after['control'][1], widget['control'][1] - 7, places=4)
+        self.assertEqual([[kind for kind, _ in contour]
+                          for contour in bridge.curves_for_path(path)], kinds)
+
+    def _outline_points(self, path):
+        return [point for contour in bridge.curves_for_path(path)
+                for _, points in contour for point in points]
+
+    def _nearest(self, points, target):
+        return sum(min(math.hypot(point[0]-other[0], point[1]-other[1]) for other in target)
+                   for point in points) / len(points)
+
+    def _mirror(self, path, matrix):
+        """Move nodes by the linear `matrix` about their box centre, as a flip does."""
+        xs = [node.position.x for node in path.nodes]
+        ys = [node.position.y for node in path.nodes]
+        cx, cy = (min(xs)+max(xs))/2.0, (min(ys)+max(ys))/2.0
+        m11, m12, m21, m22 = matrix
+        for node in path.nodes:
+            dx, dy = node.position.x-cx, node.position.y-cy
+            node.position.x = cx + m11*dx + m21*dy
+            node.position.y = cy + m12*dx + m22*dy
+        bridge.transform_stroke_data(path, matrix)
+
+    def test_flip_turns_handles_and_the_stroke_centre(self):
+        # The shoulder of n: the centre sits off the path, and the outline
+        # handles are page vectors. Flipping both ways is a half turn.
+        path = Path([
+            Node(142, 286), Node(142, 359, 'offcurve'), Node(195, 428, 'offcurve'),
+            Node(282, 428, 'curve'), Node(353, 428, 'offcurve'),
+            Node(412, 372, 'offcurve'), Node(412, 288, 'curve'), Node(412, 0)])
+        for node in path.nodes:
+            node.userData.clear()
+        path.nodes[0].userData.update({
+            bridge.CORNER_HANDLE_KEYS[1]: [19.15, 4.03, 0],
+            bridge.CORNER_HANDLE_KEYS[2]: [-8.59, 0, 0],
+            bridge.CORNER_OFFSET_LEFT_KEY: [-0.03, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [0.19, 0],
+            bridge.OFFSET_KEY: -28.7,
+            bridge.SCALE_KEY: 38.8})
+        path.nodes[3].userData.update({
+            bridge.CORNER_HANDLE_KEYS[0]: [13.58, 0, 1],
+            bridge.CORNER_HANDLE_KEYS[1]: [-12.56, 0, 1],
+            bridge.CORNER_OFFSET_LEFT_KEY: [20.86, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [-12.34, 0],
+            bridge.HEIGHT_SCALE_KEY: 92.5,
+            bridge.OFFSET_KEY: 8.1,
+            bridge.SHEAR_KEY: 10})
+        path.attributes[bridge.CAP_END_KEY] = 'horizontal'
+        path.attributes[bridge.VIRTUAL_KEY] = [{
+            'id': 'arch', 'segment': 1, 't': 0.4, 'mode': 'step', 'side': 'left',
+            'linked': False, 'direction': 'angle', 'angle': 20.0,
+            'before': {'left': 80.0, 'right': 130.0},
+            'after': {'left': 90.0, 'right': 110.0}}]
+        original = self._outline_points(path)
+        self._mirror(path, (-1.0, 0.0, 0.0, -1.0))
+        self.assertEqual(path.nodes[0].userData[bridge.OFFSET_KEY], -28.7)
+        self.assertEqual(path.nodes[3].userData[bridge.SHEAR_KEY], 10)
+        self.assertEqual(path.nodes[3].userData[bridge.CORNER_OFFSET_LEFT_KEY], [-20.86, 0])
+        self.assertEqual(path.nodes[3].userData[bridge.CORNER_HANDLE_KEYS[0]][:2], [-13.58, 0])
+        section = path.attributes[bridge.VIRTUAL_KEY][0]
+        self.assertEqual(section['side'], 'left')
+        self.assertEqual(section['before'], {'left': 80.0, 'right': 130.0})
+        self.assertEqual(section['direction'], 'angle')
+        self.assertAlmostEqual(section['angle'], 20.0)
+        self.assertEqual(path.attributes[bridge.CAP_END_KEY], 'horizontal')
+        xs = [142, 412]
+        ys = [0, 428]
+        cx, cy = (min(xs)+max(xs))/2.0, (min(ys)+max(ys))/2.0
+        turned = [(2*cx-point[0], 2*cy-point[1]) for point in original]
+        self.assertLess(self._nearest(self._outline_points(path), turned), 0.05)
+
+        flat = Path([Node(0, 0), Node(100, 0)])
+        for node in flat.nodes:
+            node.userData.clear()
+        flat.nodes[0].userData[bridge.OFFSET_KEY] = 40
+        flat.attributes[bridge.VIRTUAL_KEY] = [self.virtual_spec(direction='angle')]
+        flat.attributes[bridge.VIRTUAL_KEY][0]['angle'] = 30
+        flat.attributes[bridge.CAP_START_KEY] = 'vertical'
+        bridge.transform_stroke_data(flat, (-1.0, 0.0, 0.0, 1.0))
+        self.assertEqual(flat.nodes[0].userData[bridge.OFFSET_KEY], -40)
+        section = flat.attributes[bridge.VIRTUAL_KEY][0]
+        self.assertEqual(section['side'], 'left')
+        self.assertEqual(section['before'], {'left': 100.0, 'right': 100.0})
+        self.assertEqual(section['after']['left'], 150)
+        self.assertEqual(section['direction'], 'angle')
+        self.assertAlmostEqual(section['angle'], 150.0)
+        self.assertEqual(flat.attributes[bridge.CAP_START_KEY], 'vertical')
+
+    def test_flip_buttons_reverse_the_path_and_the_centre(self):
+        # Glyphs mirrors the positions, then reverses a path whose direction
+        # changed. For this shoulder, vertical does and horizontal does not.
+        path = Path([
+            Node(142, 286), Node(142, 359, 'offcurve'), Node(195, 428, 'offcurve'),
+            Node(282, 428, 'curve'), Node(353, 428, 'offcurve'),
+            Node(412, 372, 'offcurve'), Node(412, 288, 'curve'), Node(412, 0)])
+        for node in path.nodes:
+            node.userData.clear()
+        path.nodes[0].userData.update({
+            bridge.OFFSET_KEY: -28.7,
+            bridge.CORNER_OFFSET_LEFT_KEY: [-0.03, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [0.19, 0],
+            bridge.CORNER_HANDLE_KEYS[1]: [19.15, 4.03, 0],
+            bridge.CORNER_HANDLE_KEYS[2]: [-8.59, 0, 0]})
+        path.nodes[3].userData.update({
+            bridge.OFFSET_KEY: 8.1, bridge.SHEAR_KEY: 10,
+            bridge.CORNER_OFFSET_LEFT_KEY: [20.86, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [-12.34, 0],
+            bridge.CORNER_HANDLE_KEYS[0]: [13.58, 0, 1],
+            bridge.CORNER_HANDLE_KEYS[1]: [-12.56, 0, 1]})
+        original = self._outline_points(path)
+        nib = bridge.StrokeDefaults(156, 132)
+        heavy = [point for contour in bridge.curves_for_path(path, nib)
+                 for _, points in contour for point in points]
+        for node in path.nodes:
+            node.position.y = 478 - node.position.y
+        bridge.transform_stroke_data(path, (1.0, 0.0, 0.0, -1.0))
+        path.nodes.reverse()
+        for node, kind in zip(path.nodes, (
+                'line', 'line', 'offcurve', 'offcurve', 'curve',
+                'offcurve', 'offcurve', 'curve')):
+            node.type = kind
+        bridge.reverse_stroke_data(path)
+        for node in path.nodes:
+            node.position.x = 600 - node.position.x
+        bridge.transform_stroke_data(path, (-1.0, 0.0, 0.0, 1.0))
+        # The smooth node travelled with its data to the middle of the reversed path.
+        smooth = path.nodes[4]
+        self.assertEqual(smooth.userData[bridge.OFFSET_KEY], -8.1)
+        self.assertEqual(smooth.userData[bridge.SHEAR_KEY], 10)
+        self.assertEqual(smooth.userData[bridge.CORNER_OFFSET_LEFT_KEY][:2], [12.34, 0])
+        self.assertEqual(smooth.userData[bridge.CORNER_HANDLE_KEYS[2]][:2], [-13.58, 0])
+        target = [(600 - point[0], 478 - point[1]) for point in original]
+        self.assertLess(self._nearest(self._outline_points(path), target), 0.05)
+        heavy_after = [point for contour in bridge.curves_for_path(path, nib)
+                       for _, points in contour for point in points]
+        heavy_target = [(600 - point[0], 478 - point[1]) for point in heavy]
+        self.assertLess(self._nearest(heavy_after, heavy_target), 0.05)
+
+    def test_vertical_flip_mirrors_the_outline(self):
+        # A vertical flip mirrors about the selection and then reverses the
+        # path. The outline, including shear and corner handles, is that mirror.
+        path = Path([
+            Node(142, 286), Node(142, 359, 'offcurve'), Node(195, 428, 'offcurve'),
+            Node(282, 428, 'curve'), Node(353, 428, 'offcurve'),
+            Node(412, 372, 'offcurve'), Node(412, 288, 'curve'), Node(412, 0)])
+        for node in path.nodes:
+            node.userData.clear()
+        path.nodes[0].userData.update({
+            bridge.OFFSET_KEY: -28.7, bridge.SCALE_KEY: 38.8,
+            bridge.CORNER_OFFSET_LEFT_KEY: [-0.03, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [0.19, 0],
+            bridge.CORNER_HANDLE_KEYS[1]: [19.15, 4.03, 0],
+            bridge.CORNER_HANDLE_KEYS[2]: [-8.59, 0, 0]})
+        path.nodes[3].userData.update({
+            bridge.OFFSET_KEY: 8.1, bridge.SHEAR_KEY: 10,
+            bridge.HEIGHT_SCALE_KEY: 92.5,
+            bridge.CORNER_OFFSET_LEFT_KEY: [20.86, 0],
+            bridge.CORNER_OFFSET_RIGHT_KEY: [-12.34, 0],
+            bridge.CORNER_HANDLE_KEYS[0]: [13.58, 0, 1],
+            bridge.CORNER_HANDLE_KEYS[1]: [-12.56, 0, 1]})
+        nib = bridge.StrokeDefaults(156, 132)
+        before = [point for contour in bridge.curves_for_path(path, nib)
+                  for _, points in contour for point in points]
+        low = min(node.position.y for node in path.nodes)
+        high = max(node.position.y for node in path.nodes)
+        for node in path.nodes:
+            node.position.y = high + low - node.position.y
+        bridge.transform_stroke_data(path, (1.0, 0.0, 0.0, -1.0))
+        path.nodes.reverse()
+        for node, kind in zip(path.nodes, (
+                'line', 'line', 'offcurve', 'offcurve', 'curve',
+                'offcurve', 'offcurve', 'curve')):
+            node.type = kind
+        bridge.reverse_stroke_data(path)
+        smooth = path.nodes[4]
+        self.assertEqual(smooth.userData[bridge.SHEAR_KEY], -10)
+        self.assertEqual(smooth.userData[bridge.OFFSET_KEY], 8.1)
+        self.assertEqual(smooth.userData[bridge.CORNER_HANDLE_KEYS[0]][:2], [-12.56, 0])
+        self.assertEqual(smooth.userData[bridge.CORNER_HANDLE_KEYS[1]][:2], [13.58, 0])
+        after = [point for contour in bridge.curves_for_path(path, nib)
+                 for _, points in contour for point in points]
+        target = [(point[0], high + low - point[1]) for point in before]
+        self.assertLess(self._nearest(after, target), 0.05)
+
     def test_cap_tangent_is_copied_by_the_eyedropper(self):
         self.assertIn(bridge.CAP_TANGENT_KEYS[(False, 'left')], bridge._STROKE_ATTRIBUTES)
 
@@ -1174,8 +1371,9 @@ class BridgeTests(unittest.TestCase):
                     a = (points[3][0] - points[2][0], points[3][1] - points[2][1])
                     b = (following[1][0] - following[0][0], following[1][1] - following[0][1])
                     self.assertAlmostEqual(a[0]*b[1] - a[1]*b[0], 0, places=6)
-        # The stem's corner at the top of the bend is not a smooth outline node.
-        self.assertEqual(plain[0][:1], sheared[0][:1])
+        # The stem above the bend is not redrawn with the sheared node.
+        self.assertEqual([piece for piece in plain[0] if piece[0] == 'line'],
+                         [piece for piece in sheared[0] if piece[0] == 'line'])
 
     @staticmethod
     def _thicknesses(path, segments=(1, 2)):
@@ -1221,15 +1419,29 @@ class BridgeTests(unittest.TestCase):
                                  self._thicknesses(self._hook(40))):
             self.assertAlmostEqual(before, after, delta=max(2.0, 0.06 * before))
         # At the foot itself the curvature is (about) the same on both sides:
-        # no flat spot or bump where the redrawn curves meet.
-        for index in (1, 4):
-            k_in, k_out = core._end_curvatures(sheared[index], sheared[index + 1])
-            self.assertAlmostEqual(k_in / k_out, 1.0, delta=0.15)
-            self.assertEqual(sheared[index][1][3][1], sheared[index][1][2][1])  # level
+        # no flat spot or bump where the redrawn curves meet. A side whose
+        # handles already lie on the tangent has no curvature to compare.
+        joins = 0
+        for index in range(len(sheared) - 1):
+            arriving, leaving = sheared[index], sheared[index + 1]
+            if arriving[0] != 'cubic' or leaving[0] != 'cubic':
+                continue
+            self.assertEqual(arriving[1][3][1], arriving[1][2][1])  # level
+            curves = core._end_curvatures(arriving, leaving)
+            if curves is None:
+                continue
+            joins += 1
+            self.assertAlmostEqual(curves[0] / curves[1], 1.0, delta=0.15)
+        self.assertGreater(joins, 0)
         # A slight lean changes the curves only slightly.
         slight = bridge.curves_for_path(self._hook(1))[0]
-        for index in (1, 2, 4, 5):
-            self.assertLess(core._curve_distance(plain[index][1], slight[index][1]), 15 * 0.5**2)
+        for kind, points in slight:
+            if kind != 'cubic':
+                continue
+            end = points[-1]
+            other = min(plain, key=lambda piece: math.hypot(
+                piece[1][-1][0] - end[0], piece[1][-1][1] - end[1]))
+            self.assertLess(core._curve_distance(other[1], points), 15 * 0.5**2)
 
     def test_shear_does_not_swell_the_stroke_past_its_node(self):
         # g's link (Wide ExtraLight Low-Contrast): sheared at its left side,

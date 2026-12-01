@@ -83,15 +83,15 @@ def cap_side_handle(contours, corner, inward):
     along it. The side is the one that leaves the corner most along `inward`
     (the centerline's direction into the stroke). None where the corner is
     not on the outline (rounded off) or the side is a straight line."""
+    # The far end of the segment, not its control: a handle may have been
+    # pulled anywhere, and that must not make the side look like the cap.
     best = None
     for c, contour in enumerate(contours):
         for s, (kind, points) in enumerate(contour):
             for endpoint, handle, other in ((0, 1, -1), (-1, -2, 0)):
                 if length(sub(points[endpoint], corner)) >= 1e-5:
                     continue
-                away = sub(points[handle], corner)
-                if length(away) < 1e-9:
-                    away = sub(points[other], corner)
+                away = sub(points[other], corner)
                 size = length(away)
                 if size < 1e-9:
                     continue
@@ -131,6 +131,29 @@ def aim_cap_handles(contours, targets):
         if direction[0]*away[0] + direction[1]*away[1] < 0:
             direction = (-direction[0], -direction[1])
         points[handle] = add(corner, mul(direction, size))
+        moved[c][s] = (kind, tuple(points))
+    return moved
+
+
+def offset_cap_handles(contours, targets):
+    """Shift the control by which a side leaves a cap corner.
+
+    `targets` is [(corner, inward, (dx, dy))]. The corner stays where it is,
+    and a straight side has no control to move, so the outline keeps the same
+    segments for interpolation. The shift is on top of whatever direction the
+    handle already had, so it can sit anywhere, not only on that line.
+    """
+    moved = [list(contour) for contour in contours]
+    for corner, inward, delta in targets:
+        if abs(delta[0]) < 1e-12 and abs(delta[1]) < 1e-12:
+            continue
+        found = cap_side_handle(moved, corner, inward)
+        if found is None:
+            continue
+        c, s, handle = found
+        kind, points = moved[c][s]
+        points = list(points)
+        points[handle] = add(points[handle], delta)
         moved[c][s] = (kind, tuple(points))
     return moved
 
@@ -280,8 +303,14 @@ def _balance_sides(contours, result, edges, moves, shapers):
             return sum(band.score(pair_a[k], ('cubic', tuple(reversed(pair_b[m][1]))))
                        for k, m, band in bands)
 
+        # Score each side against the other as it is now. Updating the first
+        # side before scoring the second settles differently when left and
+        # right swap, so a mirror would not match.
+        frozen = {id(a): a.pair, id(b): b.pair}
+
         def total(shaper, other, mine, pair):
-            return score(pair, other.pair) if mine == 0 else score(other.pair, pair)
+            other_pair = frozen[id(other)]
+            return score(pair, other_pair) if mine == 0 else score(other_pair, pair)
         for shaper, other, mine in ((a, b, 0), (b, a, 1)):
             # The shared curvature at the node, then each far handle.
             for knob in ('mean', 0, 1):
@@ -1102,10 +1131,8 @@ def node_edges(segments, closed=False, italic_angle=0.0):
     _ease_sizes(rights, closed)
     _trim_folds(lefts, closed)
     _trim_folds(rights, closed)
-    count = len(lefts)
     for sides in (lefts, rights):
-        for k in range(count if closed else count-1):
-            _join(sides[k], sides[(k+1) % count], widths[k])
+        _join_chain(sides, widths, closed)
     return _edge_map(lefts, rights, indices, closed)
 
 
@@ -1953,8 +1980,12 @@ def _ease_sizes(sides, closed):
             if following is not None and abs(following.n0[axis] - side.n1[axis]) < 1e-6:
                 end = through(change, following.n1[axis] - following.n0[axis])
             slopes.append((start, end))
-        if any(abs(a - b) > 1e-9 for (a, b), axis in zip(slopes, (0, 1))
-               for b in (side.n1[axis] - side.n0[axis],)):
+        # Both ends: a slope that only the outgoing end needs was compared
+        # against the start alone, so the same segment eased after a reverse
+        # and stayed straight before it.
+        straight = [side.n1[axis] - side.n0[axis] for axis in (0, 1)]
+        if any(abs(slope - change) > 1e-9
+               for pair, change in zip(slopes, straight) for slope in pair):
             side.size_slopes = tuple(slopes)
             side._edges.clear()
             side.start, side.end = side.at(side.ta), side.at(side.tb)
@@ -2370,6 +2401,84 @@ def _refined_crossing(a, b, crossing):
     return (cost, mul(add(a.at(s), b.at(t)), 0.5), s, t)
 
 
+def _swallows_next(a, b):
+    """True when b's offset lies wholly in the inner overlap with a.
+
+    The two edges meet past b's far end, so b never reaches the outline. A
+    straight piece shorter than the stroke, tucked into a corner, is the usual
+    case: joining a to b there pulls a off its own offset, and the stem is no
+    longer a constant width.
+    """
+    if a.kind != 'line' or b.kind != 'line':
+        return False
+    size = length(sub(b.end, b.start))
+    if size <= EPS:
+        return False
+    ta, tb = a.tangent(a.tb), b.tangent(b.ta)
+    denominator = ta[0]*tb[1] - ta[1]*tb[0]
+    if abs(denominator) < NEAR_STRAIGHT:  # a shallow kink fades to smooth instead
+        return False
+    along = (sub(b.start, a.end)[0]*tb[1] - sub(b.start, a.end)[1]*tb[0]) / denominator
+    point = add(a.end, mul(ta, along))
+    back = -along  # ta is a unit vector; positive: the crossing lies before a's end
+    on = _dot(sub(point, b.start), tb)
+    return back > EPS and on >= size
+
+
+def _collapse_side(side, point):
+    """Keep side in the outline as one piece of no length, on `point`."""
+    side.start = side.end = point
+    side.ta = side.tb
+    if side.kind == 'line':
+        side.override_piece = ('line', (point, point))
+    else:
+        side.override_piece = ('cubic', (point, point, point, point))
+
+
+def _join_chain(sides, widths, closed, breaks=()):
+    """Join neighbouring sides. A side swallowed by the corner (see
+    _swallows_next) is skipped: its two neighbours meet each other, and the
+    skipped side keeps a piece of no length on that join so every centerline
+    segment still has one piece per side."""
+    breaks = set(breaks)
+    count = len(sides)
+    if count < 2:
+        return
+    last = count if closed else count - 1
+    k = 0
+    while k < last:
+        if k in breaks:
+            k += 1
+            continue
+        j = k + 1
+        skipped = []
+        while j - k < count:
+            index = j % count
+            if index == k or index in breaks or (closed and index <= k):
+                break
+            if not closed and index == count - 1:
+                break  # nothing follows the last side
+            if not _swallows_next(sides[k], sides[index]):
+                break
+            skipped.append(index)
+            j += 1
+        index = j % count
+        if skipped and index != k:
+            _join(sides[k], sides[index], widths[k])
+            point = sides[k].end
+            for s in skipped:
+                _collapse_side(sides[s], point)
+            if not closed:
+                k = j
+            elif index > k:
+                k = index
+            else:
+                k = count
+        else:
+            _join(sides[k], sides[(k + 1) % count], widths[k])
+            k += 1
+
+
 def _side_contour(sides, widths, closed, joined=False, breaks=(), zero=()):
     """The pieces of one side. After side k, a break (k in `breaks`) adds the
     line to the next side's start; `zero` adds a line of no length where the
@@ -2377,9 +2486,7 @@ def _side_contour(sides, widths, closed, joined=False, breaks=(), zero=()):
     count = len(sides)
     breaks = set(breaks)
     if not joined:
-        for k in range(count if closed else count-1):
-            if k not in breaks:
-                _join(sides[k], sides[(k+1) % count], widths[k])
+        _join_chain(sides, widths, closed, breaks)
     result = []
     for k, side in enumerate(sides):
         result.append(side.override_piece or side.piece())
@@ -3410,9 +3517,7 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
 
     def join_sides(sides, widths, side_breaks, smooths):
         n = len(sides)
-        for k in range(n if closed else n-1):
-            if k not in side_breaks:
-                _join(sides[k], sides[(k+1) % n], widths[k])
+        _join_chain(sides, widths, closed, side_breaks)
         for k in smooths:
             _smooth_virtual_join(sides[k], sides[(k+1) % n])
 
@@ -3635,9 +3740,7 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
             return {'corner': corner, 'which': 'inner' if inner_side else 'outer',
                     'flip': flip, 'node': indices[k]}
         for sides, side_breaks in ((lefts, left_breaks), (rights, right_breaks)):
-            for k in range(n):
-                if k not in side_breaks:
-                    _join(sides[k], sides[(k+1) % n], widths[k])
+            _join_chain(sides, widths, True, side_breaks)
             for k in smooth_virtuals:
                 _smooth_virtual_join(sides[k], sides[(k+1) % n])
         _apply_bevel_angles(lefts, widths, cut['left'])
@@ -3667,9 +3770,7 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
     cap_start = _usable_cap(cap_start, start_tangent, slant, start_angle)
     cap_end = _usable_cap(cap_end, end_tangent, slant, end_angle)
     for sides, side_breaks in ((lefts, left_breaks), (rights, right_breaks)):
-        for k in range(len(sides)-1):
-            if k not in side_breaks:
-                _join(sides[k], sides[k+1], widths[k])
+        _join_chain(sides, widths, False, side_breaks)
         for k in smooth_virtuals:
             _smooth_virtual_join(sides[k], sides[k+1])
     _apply_bevel_angles(lefts, widths, cut['left'])

@@ -1,6 +1,7 @@
 # encoding: utf-8
 """Variable Stroke editing tool for Glyphs 3."""
 import collections
+import ctypes
 import functools
 import math
 import time
@@ -27,6 +28,8 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY,
                            cap_curve_of, cap_curve_enabled, cap_curve_widget,
                            CAP_TANGENT_KEYS, cap_tangent_of, cap_tangent_controls,
+                           CAP_HANDLE_KEYS, cap_handle_of, transform_stroke_data,
+                           reverse_stroke_data,
                            WIDTH_KEY, HEIGHT_SCALE_KEY, CORNER_KEY, CORNER_ON_KEY, CORNER_INNER_KEY,
                            CORNER_TENSION_KEY, CORNER_RATIO_KEY, DEFAULT_CORNER_RADIUS,
                            CORNER_INNER_TENSION_KEY, CORNER_INNER_RATIO_KEY,
@@ -287,6 +290,86 @@ def _hook_copy():
     _hooked_copy.append(True)
 
 
+_hooked_transform = []
+
+
+def _hook_transform():
+    """Follow Glyphs' flip, rotate and scale with the stroke values it does not
+    move: outline-handle shifts, the centre of the thickness, virtual sections."""
+    if _hooked_transform:
+        return
+    cls = objc.lookUpClass('GSPath')
+
+    def matrix_of(transform):
+        struct = transform.transformStruct()
+        try:
+            return (struct.m11, struct.m12, struct.m21, struct.m22)
+        except AttributeError:
+            return (struct[0], struct[1], struct[2], struct[3])
+
+    def install(name, selected):
+        original = cls.instanceMethodForSelector_(name)
+
+        def wrapper(self, transform, selection=None, original=original, selected=selected):
+            if selected:
+                original(self, transform, selection)
+            else:
+                original(self, transform)
+            try:
+                if enabled(self):
+                    nodes = list(selection) if selected and selection is not None else None
+                    transform_stroke_data(self, matrix_of(transform), nodes)
+            except Exception:
+                print(traceback.format_exc())
+
+        objc.classAddMethod(cls, name, objc.selector(wrapper, selector=name,
+                                                     signature=original.signature))
+
+    install(b'transform:', False)
+    install(b'transform:selection:', True)
+    # The flip buttons do not call those. They set node positions from
+    # -[GSLayer transform:checkForSelection:doComponent:], then reverse any
+    # path whose direction changed.
+    layer = objc.lookUpClass('GSLayer')
+    original = layer.instanceMethodForSelector_(b'transform:checkForSelection:doComponent:')
+
+    def layer_transform(self, transform, check, callback, original=original):
+        original(self, transform, check, callback)
+        try:
+            matrix = matrix_of(transform)
+            for path in self.paths:
+                if not enabled(path):
+                    continue
+                if check:
+                    chosen = [node for node in path.nodes if node.selected]
+                    if not chosen:
+                        continue
+                    transform_stroke_data(path, matrix, chosen)
+                else:
+                    transform_stroke_data(path, matrix)
+        except Exception:
+            print(traceback.format_exc())
+
+    objc.classAddMethod(layer, b'transform:checkForSelection:doComponent:',
+                        objc.selector(layer_transform,
+                                      selector=b'transform:checkForSelection:doComponent:',
+                                      signature=original.signature))
+    path_reverse = cls.instanceMethodForSelector_(b'reverse')
+
+    def reverse_path(self, path_reverse=path_reverse):
+        path_reverse(self)
+        try:
+            if enabled(self):
+                reverse_stroke_data(self)
+        except Exception:
+            print(traceback.format_exc())
+
+    objc.classAddMethod(cls, b'reverse',
+                        objc.selector(reverse_path, selector=b'reverse',
+                                      signature=path_reverse.signature))
+    _hooked_transform.append(True)
+
+
 _hooked_compare = []
 
 
@@ -416,13 +499,148 @@ def _file_preview(font, stale_only=False):
 
 
 # -[GSNode elementString] writes the node and the text of its userData into a
-# fixed buffer of about 590 bytes without checking the length, and
-# -[GSNode description] calls it; Glyphs' undo manager asks for a node's
-# description whenever it records a change to the node. With the stroke
-# settings' long keys, a node with a dozen or so of them overflows that buffer
-# and Glyphs aborts. Such nodes are described briefly instead.
+# stack buffer and checks the canary afterwards. In Glyphs 3.5.1 that buffer
+# holds 551 bytes plus a NUL (sp+0x20 up to the canary at sp+0x248). Copy does
+# not ask for -description: -[GlyphsPathPlugin copy:] calls elementString
+# directly, so a node whose stroke settings run past those 551 bytes aborts
+# there. The string is built here instead, in the same form (coordinates, type,
+# " SMOOTH" when connection is 100, then the userData description with newlines
+# written as the two characters \n and every four spaces removed).
+# A node that has userData is never handed back to that method. An earlier hook
+# still called through when the rebuild raised or looked short, and the
+# original sprintf then aborted the process.
+_ELEMENT_LIMIT = 551
+_SMOOTH_CONNECTION = 100
+_FRAC_LO = 0.00099999
+_FRAC_HI = 0.9990001
+_ELEMENT_TYPES = {
+    'line': 'LINE', 'curve': 'CURVE', 'qcurve': 'QCURVE', 'offcurve': 'OFFCURVE',
+    'hobby': 'HOBBY', 'move': 'MOVE', 'special': 'SPECIAL',
+}
+_ELEMENT_TYPE_BYTES = {
+    0x01: 'LINE', 0x11: 'MOVE', 0x23: 'CURVE', 0x24: 'QCURVE',
+    0x25: 'HOBBY', 0x41: 'OFFCURVE', 0x65: 'SPECIAL',
+}
+# -[GSNode description] calls elementString too, and the undo manager asks for a
+# node's description whenever it records a change. Such nodes are described
+# briefly instead of letting that call overflow the same buffer.
 _SAFE_DESCRIPTION = 400  # characters of userData text that still fit
+# elementString loads the point with `ldp` from self+0x20, which is _position
+# in Glyphs 3.5.1. The other offsets are the ivar values in that same build,
+# used only when the runtime does not report them.
+_ELEMENT_POINT = 0x20
+_ELEMENT_IVAR_FALLBACK = {
+    '_userData': 72, '_type': 80, '_connection': 81, '_orientation': 64, '_position': 32,
+}
 _hooked_description = []
+_hooked_element = []
+_element_busy = set()
+
+
+def _round_ties_away(value):
+    """fcvtas: round to the nearest integer, ties away from zero."""
+    if value >= 0:
+        return int(math.floor(value + 0.5))
+    return int(math.ceil(value - 0.5))
+
+
+def _element_coordinates(x, y):
+    """The coordinate half of an element string, as elementString prints it."""
+    fx, fy = abs(math.modf(x)[0]), abs(math.modf(y)[0])
+
+    def almost(frac):
+        return frac < _FRAC_LO or frac > _FRAC_HI
+
+    if almost(fx) and almost(fy):
+        return '%d %d' % (_round_ties_away(x), _round_ties_away(y))
+
+    def one(value, frac, space):
+        text = '%.3f' % value if _FRAC_LO <= frac <= _FRAC_HI else '%.0f' % value
+        return text + (' ' if space else '')
+
+    return one(x, fx, True) + one(y, fy, False)
+
+
+def _flatten_described(described):
+    """userData description the way elementString appends it."""
+    if hasattr(described, 'stringByReplacingOccurrencesOfString_withString_'):
+        text = described.stringByReplacingOccurrencesOfString_withString_('\n', '\\n')
+        text = text.stringByReplacingOccurrencesOfString_withString_('    ', '')
+        return str(text)
+    return described.replace('\n', '\\n').replace('    ', '')
+
+
+def _node_element_string(x, y, word, connection, orientation, described):
+    """One node's element string, including userData when there is any."""
+    body = _element_coordinates(float(x), float(y))
+    if orientation:
+        body = '|' + body
+    body += ' ' + word
+    if connection == _SMOOTH_CONNECTION and word != 'OFFCURVE':
+        body += ' SMOOTH'
+    if described:
+        body += ' ' + _flatten_described(described)
+    return body
+
+
+def _element_type_word(node):
+    try:
+        kind = node.type
+        text = kind.decode('utf-8') if isinstance(kind, bytes) else str(kind)
+    except Exception:
+        text = ''
+    word = _ELEMENT_TYPES.get(text.lower())
+    if word is not None:
+        return word
+    try:
+        return _ELEMENT_TYPE_BYTES.get(int(node.pyobjc_instanceMethods.type()), 'n/a')
+    except Exception:
+        return 'n/a'
+
+
+def _point_xy(point):
+    try:
+        return float(point.x), float(point.y)
+    except Exception:
+        return float(point[0]), float(point[1])
+
+
+def _long_element_string(node, described):
+    try:
+        point = node.pyobjc_instanceMethods.positionPrecise()
+    except Exception:
+        point = node.position
+    x, y = _point_xy(point)
+    try:
+        connection = int(node.pyobjc_instanceMethods.connection())
+    except Exception:
+        connection = 0
+    try:
+        orientation = int(node.pyobjc_instanceMethods.orientation())
+    except Exception:
+        orientation = 0
+    return _node_element_string(x, y, _element_type_word(node), connection,
+                                orientation, described)
+
+
+def _element_text_from_fields(x, y, type_byte, connection, orientation, described):
+    """elementString's text from the bytes it actually loads."""
+    word = _ELEMENT_TYPE_BYTES.get(int(type_byte) & 0xff, 'n/a')
+    return _node_element_string(x, y, word, int(connection), int(orientation), described)
+
+
+def _copy_element_text(count, text):
+    """The string elementString should return, or None to let Glyphs write it.
+
+    Glyphs sprintfs into a 551-byte stack buffer. Once userData is present that
+    buffer is not used, including when the text could not be measured: calling
+    through is what aborts the process.
+    """
+    if not count:
+        return None
+    if text:
+        return text
+    return '0 0 LINE'
 
 
 def _hook_node_description():
@@ -447,6 +665,182 @@ def _hook_node_description():
     objc.classAddMethod(cls, name, objc.selector(wrapper, selector=name,
                                                  signature=original.signature))
     _hooked_description.append(True)
+
+
+def _log_element_failure(message):
+    try:
+        with open('/tmp/VariableStroke-elementString.log', 'a', encoding='utf-8') as handle:
+            handle.write(message)
+            if not message.endswith('\n'):
+                handle.write('\n')
+    except Exception:
+        pass
+
+
+def _hook_element_string():
+    """Keep -elementString off its stack buffer when the node has userData.
+
+    pathDict:corners: releases the returned string with CFRelease, so the
+    implementation has to hand back a +1 object. A method added from Python is
+    autoreleased on the way out and that release frees the string the path is
+    still holding, so the replacement is a C function. Nodes with no userData
+    still go to Glyphs. Every other node comes back as a CFString created here.
+    Calling the original after a failed measurement is the abort: the sprintf
+    runs anyway and the canary fails."""
+    if _hooked_element:
+        return
+    libobjc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+    core = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    for name in ('objc_getClass', 'class_getInstanceVariable', 'class_getInstanceMethod',
+                 'object_getClass', 'sel_registerName', 'method_getImplementation',
+                 'method_setImplementation'):
+        getattr(libobjc, name).restype = ctypes.c_void_p
+    libobjc.objc_getClass.argtypes = [ctypes.c_char_p]
+    libobjc.class_getInstanceVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    libobjc.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libobjc.object_getClass.argtypes = [ctypes.c_void_p]
+    libobjc.sel_registerName.argtypes = [ctypes.c_char_p]
+    libobjc.method_getImplementation.argtypes = [ctypes.c_void_p]
+    libobjc.method_setImplementation.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libobjc.ivar_getOffset.restype = ctypes.c_long
+    libobjc.ivar_getOffset.argtypes = [ctypes.c_void_p]
+    core.CFStringCreateWithCString.restype = ctypes.c_void_p
+    core.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                               ctypes.c_uint32]
+    imp_type = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    node_class = libobjc.objc_getClass(b'GSNode')
+    selector = libobjc.sel_registerName(b'elementString')
+    method = libobjc.class_getInstanceMethod(node_class, selector) if node_class else None
+    if not method:
+        return
+    original = imp_type(libobjc.method_getImplementation(method))
+
+    def ivar_offset(name, node_class=node_class):
+        ivar = libobjc.class_getInstanceVariable(node_class, name.encode('ascii'))
+        if ivar:
+            offset = int(libobjc.ivar_getOffset(ivar))
+            if 0 < offset < 512:
+                return offset
+        return _ELEMENT_IVAR_FALLBACK[name]
+
+    offsets = {name: ivar_offset(name) for name in _ELEMENT_IVAR_FALLBACK}
+    user_sel = libobjc.sel_registerName(b'userData')
+    user_method = libobjc.class_getInstanceMethod(node_class, user_sel)
+    user_imp = (imp_type(libobjc.method_getImplementation(user_method))
+                if user_method else None)
+    imps = {}
+
+    def method_imp(cls, name, restype):
+        key = (cls, name)
+        cached = imps.get(key)
+        if cached:
+            return cached
+        sel = libobjc.sel_registerName(name)
+        found = libobjc.class_getInstanceMethod(cls, sel) if cls else None
+        if not found:
+            imps[key] = (sel, None)
+            return sel, None
+        function = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p)(
+            libobjc.method_getImplementation(found))
+        imps[key] = (sel, function)
+        return sel, function
+
+    def field_pointer(obj, offset):
+        return ctypes.cast(obj + offset, ctypes.POINTER(ctypes.c_void_p)).contents.value or 0
+
+    def field_byte(obj, offset, signed):
+        kind = ctypes.c_int8 if signed else ctypes.c_uint8
+        return int(ctypes.cast(obj + offset, ctypes.POINTER(kind)).contents.value)
+
+    def field_point(obj, offset):
+        pair = ctypes.cast(obj + offset, ctypes.POINTER(ctypes.c_double))
+        return float(pair[0]), float(pair[1])
+
+    def user_data(self_ptr):
+        # elementString reads the ivar, not the Python property.
+        try:
+            data = field_pointer(self_ptr, offsets['_userData'])
+        except Exception:
+            data = 0
+        if data or user_imp is None:
+            return data
+        try:
+            return user_imp(self_ptr, user_sel) or 0
+        except Exception:
+            return 0
+
+    def object_count(obj):
+        if not obj:
+            return 0
+        sel, function = method_imp(libobjc.object_getClass(obj), b'count', ctypes.c_uint64)
+        if function is None:
+            return 1
+        return int(function(obj, sel))
+
+    def described_text(data):
+        cls = libobjc.object_getClass(data)
+        sel, function = method_imp(cls, b'description', ctypes.c_void_p)
+        if function is None:
+            return None
+        described = function(data, sel)
+        if not described:
+            return None
+        usel, utf8 = method_imp(libobjc.object_getClass(described), b'UTF8String',
+                                ctypes.c_void_p)
+        if utf8 is None:
+            return None
+        raw = utf8(described, usel)
+        if not raw:
+            return None
+        return ctypes.cast(raw, ctypes.c_char_p).value.decode('utf-8', 'replace')
+
+    def text_for(self_ptr, data):
+        try:
+            described = described_text(data)
+            if described is None:
+                raise RuntimeError('userData description was empty')
+            x, y = field_point(self_ptr, offsets['_position'])
+            return _element_text_from_fields(
+                x, y,
+                field_byte(self_ptr, offsets['_type'], False),
+                field_byte(self_ptr, offsets['_connection'], False),
+                field_byte(self_ptr, offsets['_orientation'], True),
+                described)
+        except Exception:
+            _log_element_failure(traceback.format_exc())
+        try:
+            node = objc.objc_object(c_void_p=self_ptr)
+            described = objc.objc_object(c_void_p=data).description()
+            return _long_element_string(node, described)
+        except Exception:
+            _log_element_failure(traceback.format_exc())
+        return None
+
+    def create(text, core=core):
+        made = core.CFStringCreateWithCString(None, text.encode('utf-8'), 0x08000100)
+        return made or 0
+
+    def implementation(self_ptr, _sel, original=original):
+        if not self_ptr or self_ptr in _element_busy:
+            return create('0 0 LINE')
+        _element_busy.add(self_ptr)
+        try:
+            data = user_data(self_ptr)
+            count = object_count(data)
+            owned = _copy_element_text(count, text_for(self_ptr, data) if count else None)
+            if owned is None:
+                return original(self_ptr, _sel)
+            made = create(owned)
+            return made or create('0 0 LINE')
+        except Exception:
+            _log_element_failure(traceback.format_exc())
+            return create('0 0 LINE')
+        finally:
+            _element_busy.discard(self_ptr)
+
+    callback = imp_type(implementation)
+    libobjc.method_setImplementation(method, ctypes.cast(callback, ctypes.c_void_p))
+    _hooked_element.append((callback, original, libobjc, core, imps, user_imp))
 
 
 def _invalidate(layer, paths=None):
@@ -3341,6 +3735,42 @@ class VariableStrokeTool(SelectTool):
                     yield path, widget
 
     @objc.python_method
+    def _cap_free_handles(self, strokes, defaults, selected):
+        """(path, widget) for cap-corner controls that are not already a node's
+        outline handle: the far handle of a curve running into the cap, as at
+        the end of an open stroke. Shown with the end node or the node before
+        it selected, and dragged freely (see cap handles)."""
+        if not selected:
+            return []
+        result = []
+        for path, items in strokes:
+            if path.closed:
+                continue
+            on_curve = [node for node, kind, _, _ in items if kind != OFFCURVE]
+            if len(on_curve) < 2:
+                continue
+            ends = set()
+            if on_curve[0] in selected or on_curve[1] in selected:
+                ends.add(False)
+            if on_curve[-1] in selected or on_curve[-2] in selected:
+                ends.add(True)
+            if not ends:
+                continue
+            try:
+                widgets = cap_tangent_controls(path, defaults, items)
+                beziers = corner_bezier_controls(path, defaults, items)
+            except ValueError:
+                continue
+            for widget in widgets:
+                if widget['at_end'] not in ends:
+                    continue
+                if any(length(sub(widget['control'], other['control'])) < 1e-3
+                       for other in beziers):
+                    continue
+                result.append((path, widget))
+        return result
+
+    @objc.python_method
     def _cap_tangent_handles(self, strokes, defaults, selected):
         """(path, widget) for the handles by which the outline leaves the cap
         corners: on the caps tab, at the selected end nodes only."""
@@ -3533,6 +3963,10 @@ class VariableStrokeTool(SelectTool):
                           self._corner_bezier_handles(strokes, defaults, selected)
                           if not any(length(sub(widget['control'], other['control'])) < 1e-3
                                      for _, other in tangent_handles)]
+        free_handles = [(path, widget) for path, widget in
+                        self._cap_free_handles(strokes, defaults, selected)
+                        if not any(length(sub(widget['control'], other['control'])) < 1e-3
+                                   for _, other in tangent_handles)]
         selected_nibs = list(self._selected_nibs(strokes, defaults, selected))
         previews = [item for item in selected_nibs if item[4]]
         for kind, _, widget, position in self._corner_parts(strokes, defaults, selected):
@@ -3591,6 +4025,17 @@ class VariableStrokeTool(SelectTool):
                 NSBezierPath.bezierPathWithRect_(((x-small, y-small), (small*2, small*2))).fill()
         control_color = _outline_control_color()
         for _, widget in bezier_handles:
+            corner, control = widget['corner'], widget['control']
+            control_color.colorWithAlphaComponent_(0.6).set()
+            line = NSBezierPath.bezierPath()
+            line.moveToPoint_(corner)
+            line.lineToPoint_(control)
+            line.setLineWidth_(1.0 / scale)
+            line.stroke()
+            control_color.set()
+            NSBezierPath.bezierPathWithOvalInRect_(
+                ((control[0]-small, control[1]-small), (small*2, small*2))).fill()
+        for _, widget in free_handles:
             corner, control = widget['corner'], widget['control']
             control_color.colorWithAlphaComponent_(0.6).set()
             line = NSBezierPath.bezierPath()
@@ -3934,9 +4379,31 @@ class VariableStrokeTool(SelectTool):
                     self._select_node(layer, widget['node'])
                     layer.beginChanges()
                     self._drag = {'kind': 'cap-tangent', 'layer': layer, 'path': path,
-                                  'corner': widget['corner'],
+                                  'node': widget['node'], 'side': widget['side'],
+                                  'corner': widget['corner'], 'start': point,
+                                  'initial': cap_handle_of(widget['node'].userData,
+                                                           widget['side']),
                                   'end_side': (widget['at_end'], widget['side'])}
                     self._select_tab('caps')
+                    self._last_ui_state = None
+                    self._refresh_ui()
+                    return
+            free_hits = [(length(sub(point, widget['control'])), path, widget)
+                         for path, widget in self._cap_free_handles(
+                             strokes, defaults, set(layer.selection))
+                         if not any(length(sub(widget['control'], other['control'])) < 1e-3
+                                    for _, _, other in tangent_hits)]
+            if free_hits:
+                distance, path, widget = min(free_hits, key=lambda hit: hit[0])
+                if distance <= threshold:
+                    self._select_node(layer, widget['node'])
+                    layer.beginChanges()
+                    self._drag = {'kind': 'cap-handle', 'layer': layer, 'path': path,
+                                  'node': widget['node'], 'side': widget['side'],
+                                  'corner': widget['corner'], 'start': point,
+                                  'initial': cap_handle_of(widget['node'].userData,
+                                                           widget['side'])}
+                    self._select_tab('node')
                     self._last_ui_state = None
                     self._refresh_ui()
                     return
@@ -4108,6 +4575,24 @@ class VariableStrokeTool(SelectTool):
         objc.super(VariableStrokeTool, self).keyDown_(event)
 
     @objc.python_method
+    def _move_cap_handle(self, drag, mouse):
+        """Put a cap corner's outgoing control on `mouse`. Shift keeps it on
+        the horizontal or vertical through the corner."""
+        initial, start, corner = drag['initial'], drag['start'], drag['corner']
+        target = mouse
+        if NSEvent.modifierFlags() & NSEventModifierFlagShift:
+            away = (mouse[0]-corner[0], mouse[1]-corner[1])
+            if abs(away[0]) >= abs(away[1]):
+                target = (mouse[0], corner[1])
+            else:
+                target = (corner[0], mouse[1])
+        drag['node'].userData[CAP_HANDLE_KEYS[drag['side']]] = [
+            round(initial[0] + target[0] - start[0], 2),
+            round(initial[1] + target[1] - start[1], 2)]
+        _invalidate(drag['layer'], [drag['path']])
+        self._redraw()
+
+    @objc.python_method
     def _drag_corner(self, drag, mouse):
         widget, node = drag['widget'], drag['node']
         kind = drag['kind']
@@ -4234,6 +4719,11 @@ class VariableStrokeTool(SelectTool):
             drag['node'].userData[key] = value
             _invalidate(drag['layer'], [drag['path']])
             self._redraw()
+            return
+        if drag.get('kind') == 'cap-handle' or (
+                drag.get('kind') == 'cap-tangent' and
+                NSEvent.modifierFlags() & NSEventModifierFlagOption):
+            self._move_cap_handle(drag, (loc.x, loc.y))
             return
         if drag.get('kind') == 'cap-tangent':
             away = sub((loc.x, loc.y), drag['corner'])
@@ -4417,5 +4907,13 @@ except Exception:
     print(traceback.format_exc())
 try:
     _hook_node_description()
+except Exception:
+    print(traceback.format_exc())
+try:
+    _hook_element_string()
+except Exception:
+    print(traceback.format_exc())
+try:
+    _hook_transform()
 except Exception:
     print(traceback.format_exc())

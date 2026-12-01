@@ -501,5 +501,105 @@ class VirtualModeHelperTests(unittest.TestCase):
         self.assertNotIn('anchorStart', changed)
 
 
+class ElementStringTests(unittest.TestCase):
+    """The text -[GSNode elementString] would write, built without its stack buffer."""
+
+    @classmethod
+    def setUpClass(cls):
+        module = ast.parse(PLUGIN.read_text())
+        names = {'_round_ties_away', '_element_coordinates', '_flatten_described',
+                 '_node_element_string', '_element_text_from_fields', '_copy_element_text'}
+        needed = {'_FRAC_LO', '_FRAC_HI', '_SMOOTH_CONNECTION', '_ELEMENT_TYPE_BYTES'}
+        body = []
+        for node in module.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id in needed for target in node.targets):
+                body.append(node)
+            elif isinstance(node, ast.FunctionDef) and node.name in names:
+                body.append(node)
+        cls.namespace = {'math': math}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
+                     str(PLUGIN), 'exec'), cls.namespace)
+
+    def test_coordinates_follow_element_string(self):
+        coordinates = self.namespace['_element_coordinates']
+        self.assertEqual(coordinates(552, 317), '552 317')
+        self.assertEqual(coordinates(552.25, 317), '552.250 317')
+        self.assertEqual(coordinates(1.0001, 2.9995), '1 3')
+        self.assertEqual(coordinates(-1.5, 0), '-1.500 0')
+
+    def test_smooth_and_orientation_match_the_type_suffix(self):
+        element = self.namespace['_node_element_string']
+        self.assertEqual(element(10, 20, 'LINE', 100, 0, None), '10 20 LINE SMOOTH')
+        self.assertEqual(element(10, 20, 'OFFCURVE', 100, 1, None), '|10 20 OFFCURVE')
+        self.assertEqual(element(10, 20, 'CURVE', 0, -1, None), '|10 20 CURVE')
+
+    def test_user_data_is_flattened_the_way_element_string_does(self):
+        element = self.namespace['_node_element_string']
+        described = '{\n    key =     (\n        1\n    );\n}'
+        self.assertEqual(element(1, 2, 'LINE', 0, 0, described),
+                         r'1 2 LINE {\nkey = (\n1\n);\n}')
+
+    def test_e_hira_corner_node_does_not_fit_the_buffer(self):
+        # The on-curve node of え at (552, 317): ten stroke keys. Foundation's
+        # description of that dictionary, newlines and indents included.
+        described = (
+            '{\n'
+            '    "com.codex.VariableStroke.cornerHandleLeftIn" =     (\n'
+            '        "7.69",\n'
+            '        0,\n'
+            '        1\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.cornerHandleLeftOut" =     (\n'
+            '        "-24.36",\n'
+            '        0,\n'
+            '        1\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.cornerHandleRightIn" =     (\n'
+            '        "-17.23",\n'
+            '        0,\n'
+            '        1\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.cornerHandleRightOut" =     (\n'
+            '        "-29.55",\n'
+            '        0,\n'
+            '        1\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.cornerOffsetLeft" =     (\n'
+            '        "27.57",\n'
+            '        0\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.cornerOffsetRight" =     (\n'
+            '        "-7.17",\n'
+            '        "-0.03"\n'
+            '    );\n'
+            '    "com.codex.VariableStroke.heightScale" = "85.5";\n'
+            '    "com.codex.VariableStroke.offset" = "-7.7";\n'
+            '    "com.codex.VariableStroke.scale" = 90;\n'
+            '    "com.codex.VariableStroke.shear" = 20;\n'
+            '}'
+        )
+        text = self.namespace['_node_element_string'](552, 317, 'CURVE', 100, 0, described)
+        self.assertGreater(len(text.encode('utf-8')), 551)
+        self.assertTrue(text.startswith('552 317 CURVE SMOOTH '))
+        for key in ('cornerHandleLeftIn', 'cornerHandleRightOut', 'heightScale', 'shear'):
+            self.assertIn(key, text)
+
+    def test_user_data_is_never_handed_back_to_glyphs(self):
+        decide = self.namespace['_copy_element_text']
+        fields = self.namespace['_element_text_from_fields']
+        self.assertIsNone(decide(0, None))
+        self.assertIsNone(decide(0, '10 20 LINE'))
+        short = fields(10, 20, 0x01, 0, 0, '{\n    key = 1;\n}')
+        self.assertEqual(decide(1, short), short)
+        self.assertLess(len(short.encode('utf-8')), 551)
+        missing = decide(3, None)
+        self.assertIsNotNone(missing)
+        self.assertNotIn('SMOOTH', missing)
+        curve = fields(552, 317, 0x23, 100, 0, '{\n    shear = 20;\n}')
+        self.assertEqual(decide(10, curve), curve)
+        self.assertTrue(curve.startswith('552 317 CURVE SMOOTH '))
+
+
 if __name__ == '__main__':
     unittest.main()

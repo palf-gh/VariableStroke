@@ -12,7 +12,7 @@ from variable_stroke_core import (outline_curves, joined_outline, contour_crossi
                                   crossing_loops, ellipse_nib_edges, sub, add, mul,
                                   _area, _flat_piece, _reverse, _piece_tangent,
                                   move_outline_vertices, shear_outline_vertices,
-                                  aim_cap_handles, cap_side_handle, length,
+                                  aim_cap_handles, offset_cap_handles, cap_side_handle, length,
                                   cubic_derivative,
                                   outline_direction_at_vertex, DEFAULT_CAP_CURVE)
 import width_profile
@@ -84,6 +84,11 @@ CAP_TANGENT_KEYS = {
     (False, 'right'): 'com.codex.VariableStroke.capStartRightTangent',
     (True, 'left'): 'com.codex.VariableStroke.capEndLeftTangent',
     (True, 'right'): 'com.codex.VariableStroke.capEndRightTangent'}
+# Extra shift of the control that leaves a cap corner, on the node at that
+# end, per side. On top of the tangent angle: the handle can sit anywhere.
+CAP_HANDLE_KEYS = {
+    'left': 'com.codex.VariableStroke.capHandleLeft',
+    'right': 'com.codex.VariableStroke.capHandleRight'}
 # Width profiles (see width_profile): the font's library {id: profile} and, per
 # path, the id of the profile it uses. Interpolated layers cannot reach their
 # font, so they carry the profile itself.
@@ -1805,6 +1810,319 @@ def corner_bezier_controls(path, defaults=None, items=None):
     return result
 
 
+def cap_handle_of(data, side):
+    """Extra shift of the control leaving a cap corner, or (0, 0)."""
+    value = data.get(CAP_HANDLE_KEYS[side], (0, 0)) if data else (0, 0)
+    try:
+        x, y = float(value[0]), float(value[1])
+        return (x, y) if math.isfinite(x) and math.isfinite(y) else (0.0, 0.0)
+    except (TypeError, ValueError, IndexError, KeyError):
+        return (0.0, 0.0)
+
+
+# Page-space shifts stored per side. A reflection swaps the sides, because the
+# path keeps its node order while its left and right trade places.
+_PAGE_VECTOR_PAIRS = (
+    (CORNER_HANDLE_KEYS[0], CORNER_HANDLE_KEYS[2]),
+    (CORNER_HANDLE_KEYS[1], CORNER_HANDLE_KEYS[3]),
+    (CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY),
+    (CAP_HANDLE_KEYS['left'], CAP_HANDLE_KEYS['right']))
+
+
+def _linear_apply(matrix, x, y):
+    """(x, y) through the linear part (m11, m12, m21, m22) of an affine transform."""
+    m11, m12, m21, m22 = matrix
+    return (m11*x + m21*y, m12*x + m22*y)
+
+
+def _reflected(matrix):
+    m11, m12, m21, m22 = matrix
+    return m11*m22 - m21*m12 < 0
+
+
+def _axis_angle(matrix, degrees):
+    """Where a page direction points after `matrix`, in degrees from 0 to 180."""
+    radians = math.radians(degrees)
+    x, y = _linear_apply(matrix, math.cos(radians), math.sin(radians))
+    if abs(x) < 1e-9 and abs(y) < 1e-9:
+        return degrees % 180.0
+    return math.degrees(math.atan2(y, x)) % 180.0
+
+
+def _page_direction(direction, angle, matrix):
+    """A virtual section's page axis after `matrix`: ('horizontal'|'vertical'|'angle', degrees)."""
+    if direction == 'horizontal':
+        vector = (1.0, 0.0)
+    elif direction == 'vertical':
+        vector = (0.0, 1.0)
+    elif direction == 'angle':
+        radians = math.radians(angle or 0.0)
+        vector = (math.cos(radians), math.sin(radians))
+    else:
+        return direction, angle
+    x, y = _linear_apply(matrix, *vector)
+    if abs(x) < 1e-9 and abs(y) < 1e-9:
+        return direction, angle
+    if abs(y) <= abs(x)*1e-6:
+        return 'horizontal', 0.0
+    if abs(x) <= abs(y)*1e-6:
+        return 'vertical', 0.0
+    return 'angle', round(math.degrees(math.atan2(y, x)) % 180.0, 2)
+
+
+def _stored_vector(value):
+    try:
+        x, y = float(value[0]), float(value[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y, list(value[2:]) if len(value) > 2 else [])
+
+
+def _put_vector(data, key, item, matrix):
+    if item is None:
+        _pop(data, key)
+        return
+    x, y = _linear_apply(matrix, item[0], item[1])
+    stored = [round(x, 2), round(y, 2)]
+    stored.extend(item[2])
+    data[key] = stored
+
+
+def _transform_vector_pair(data, left_key, right_key, matrix, reflected):
+    left = _stored_vector(data.get(left_key)) if left_key in data else None
+    right = _stored_vector(data.get(right_key)) if right_key in data else None
+    if reflected:
+        _put_vector(data, left_key, right, matrix)
+        _put_vector(data, right_key, left, matrix)
+    else:
+        _put_vector(data, left_key, left, matrix)
+        _put_vector(data, right_key, right, matrix)
+
+
+def _negate_stored(data, key):
+    if key not in data:
+        return
+    try:
+        value = float(data[key])
+    except (TypeError, ValueError):
+        return
+    if math.isfinite(value):
+        data[key] = round(-value, 4)
+
+
+def _transform_stored_angle(data, key, matrix):
+    if key not in data:
+        return
+    try:
+        angle = float(data[key])
+    except (TypeError, ValueError):
+        return
+    if math.isfinite(angle):
+        data[key] = round(_axis_angle(matrix, angle), 2)
+
+
+def _transform_cap_style(style, angle, matrix):
+    """A page-aligned cap follows the axis it was cut along."""
+    if style not in ('horizontal', 'vertical', 'angle'):
+        return style, angle
+    direction, turned = _page_direction(style, angle, matrix)
+    if direction == 'horizontal':
+        return 'horizontal', angle
+    if direction == 'vertical':
+        return 'vertical', angle
+    return 'angle', turned
+
+
+def _swapped_sides(values):
+    values = dict(values or {})
+    values['left'], values['right'] = values.get('right', 100.0), values.get('left', 100.0)
+    return values
+
+
+def _transform_sections(raw, matrix, reflected):
+    result = []
+    for item in raw:
+        try:
+            data = dict(item)
+        except (TypeError, ValueError):
+            continue
+        if reflected:
+            data['side'] = {'left': 'right', 'right': 'left'}.get(data.get('side', 'both'),
+                                                                  data.get('side', 'both'))
+            data['before'] = _swapped_sides(data.get('before'))
+            data['after'] = _swapped_sides(data.get('after'))
+        direction, angle = _page_direction(data.get('direction', 'normal'),
+                                           data.get('angle', 0.0), matrix)
+        data['direction'] = direction
+        data['angle'] = angle
+        result.append(data)
+    return result
+
+
+def transform_stroke_data(path, matrix, nodes=None):
+    """Turn stored stroke values with the linear part of a transform.
+
+    Glyphs transforms node positions and leaves userData where it was. Shifts of
+    outline handles are page vectors, so they take the same matrix. The centre
+    of the thickness and a virtual section's left and right are measured from
+    the path direction: a reflection (flip horizontal, or flip vertical) swaps
+    them, and flipping both ways, a half turn, swaps them back. `nodes` limits
+    which nodes change; path-level values change only with the whole path.
+    `matrix` is (m11, m12, m21, m22).
+    """
+    try:
+        m11, m12, m21, m22 = (float(value) for value in matrix)
+    except (TypeError, ValueError):
+        return
+    if not all(math.isfinite(value) for value in (m11, m12, m21, m22)):
+        return
+    matrix = (m11, m12, m21, m22)
+    if abs(m11-1.0) < 1e-9 and abs(m12) < 1e-9 and abs(m21) < 1e-9 and abs(m22-1.0) < 1e-9:
+        return
+    reflected = _reflected(matrix)
+    chosen = None if nodes is None else set(nodes)
+    try:
+        on_curve = [node for node in path.nodes if node.type != OFFCURVE]
+    except (AttributeError, TypeError):
+        return
+    whole = chosen is None or all(node in chosen for node in on_curve)
+    for node in on_curve:
+        if chosen is not None and node not in chosen:
+            continue
+        try:
+            data = node.userData
+        except AttributeError:
+            continue
+        if not data:
+            continue
+        # A reflection reverses the outline against a pointwise mirror, so the
+        # handle that arrives at a corner leaves it afterwards. Offsets and cap
+        # handles stay on their own side.
+        if reflected:
+            handle_pairs = (
+                (CORNER_HANDLE_KEYS[0], CORNER_HANDLE_KEYS[3]),
+                (CORNER_HANDLE_KEYS[1], CORNER_HANDLE_KEYS[2]))
+        else:
+            handle_pairs = (
+                (CORNER_HANDLE_KEYS[0], CORNER_HANDLE_KEYS[2]),
+                (CORNER_HANDLE_KEYS[1], CORNER_HANDLE_KEYS[3]))
+        for left_key, right_key in handle_pairs:
+            _transform_vector_pair(data, left_key, right_key, matrix, reflected)
+        for left_key, right_key in _PAGE_VECTOR_PAIRS[2:]:
+            _transform_vector_pair(data, left_key, right_key, matrix, reflected)
+        if reflected:
+            _negate_stored(data, OFFSET_KEY)
+            _negate_stored(data, SHEAR_KEY)
+        _transform_stored_angle(data, ROTATION_KEY, matrix)
+        _transform_stored_angle(data, BEVEL_ANGLE_KEY, matrix)
+    if not whole:
+        return
+    try:
+        attributes = path.attributes
+    except AttributeError:
+        return
+    tangents = {}
+    for at_end in (False, True):
+        for side in ('left', 'right'):
+            key = CAP_TANGENT_KEYS[(at_end, side)]
+            if key not in attributes:
+                continue
+            try:
+                angle = float(attributes.get(key))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(angle):
+                continue
+            dest = CAP_TANGENT_KEYS[(at_end, 'right' if side == 'left' else 'left')] \
+                if reflected else key
+            tangents[dest] = round(_axis_angle(matrix, angle), 2)
+    for key in CAP_TANGENT_KEYS.values():
+        if key in attributes and key not in tangents:
+            _pop(attributes, key)
+    for key, angle in tangents.items():
+        attributes[key] = angle
+    for style_key, angle_key in ((CAP_START_KEY, CAP_START_ANGLE_KEY),
+                                 (CAP_END_KEY, CAP_END_ANGLE_KEY)):
+        style = attributes.get(style_key)
+        try:
+            angle = float(attributes.get(angle_key, 0.0))
+        except (TypeError, ValueError):
+            angle = 0.0
+        turned_style, turned_angle = _transform_cap_style(style, angle, matrix)
+        if turned_style != style and turned_style is not None:
+            attributes[style_key] = turned_style
+        if turned_style == 'angle' and (style == 'angle' or turned_style != style):
+            attributes[angle_key] = turned_angle
+    raw = attributes.get(VIRTUAL_KEY)
+    if raw:
+        transformed = _transform_sections(raw, matrix, reflected)
+        try:
+            unchanged = transformed == [dict(item) for item in raw]
+        except (TypeError, ValueError):
+            unchanged = False
+        if not unchanged:
+            attributes[VIRTUAL_KEY] = transformed
+
+
+def _swap_mapping(mapping, pairs):
+    """Exchange each pair of keys. A missing side is cleared on the other."""
+    found = {}
+    for left_key, right_key in pairs:
+        if left_key in mapping or right_key in mapping:
+            found[(left_key, right_key)] = (mapping.get(left_key), mapping.get(right_key))
+    for left_key, right_key in pairs:
+        if (left_key, right_key) not in found:
+            continue
+        _pop(mapping, left_key)
+        _pop(mapping, right_key)
+    for (left_key, right_key), (left_value, right_value) in found.items():
+        if right_value is not None:
+            mapping[left_key] = right_value
+        if left_value is not None:
+            mapping[right_key] = left_value
+
+
+def reverse_stroke_data(path):
+    """Keep the stroke looking the same after the path is reversed.
+
+    Glyphs' flip buttons mirror the positions and then reverse a path whose
+    direction changed, so the centre of the thickness and the left and right
+    handles would otherwise stay on the old side. Page vectors are left as
+    they are: the mirror itself moves them.
+    """
+    try:
+        on_curve = [node for node in path.nodes if node.type != OFFCURVE]
+    except (AttributeError, TypeError):
+        return
+    handle_pairs = (
+        (CORNER_HANDLE_KEYS[0], CORNER_HANDLE_KEYS[2]),
+        (CORNER_HANDLE_KEYS[1], CORNER_HANDLE_KEYS[3]),
+        (CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY),
+        (CAP_HANDLE_KEYS['left'], CAP_HANDLE_KEYS['right']))
+    for node in on_curve:
+        try:
+            data = node.userData
+        except AttributeError:
+            continue
+        if not data:
+            continue
+        _swap_mapping(data, handle_pairs)
+        _negate_stored(data, OFFSET_KEY)
+    try:
+        attributes = path.attributes
+    except AttributeError:
+        return
+    _swap_mapping(attributes, (
+        (CAP_START_KEY, CAP_END_KEY),
+        (CAP_START_ANGLE_KEY, CAP_END_ANGLE_KEY),
+        (CAP_START_CURVE_KEY, CAP_END_CURVE_KEY),
+        (CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY),
+        (CAP_TANGENT_KEYS[(False, 'left')], CAP_TANGENT_KEYS[(True, 'right')]),
+        (CAP_TANGENT_KEYS[(False, 'right')], CAP_TANGENT_KEYS[(True, 'left')])))
+
+
 def cap_tangent_of(path, at_end, side):
     """Page angle (degrees, 0 to 180) the outline leaves a cap corner along,
     or None where the stroke decides."""
@@ -2107,6 +2425,11 @@ def copy_stroke_settings(source, target):
                     data[key] = list(corner_handle_of(source_data, side, incoming))
                 else:
                     _pop(data, key)
+        for side, key in CAP_HANDLE_KEYS.items():
+            if key in source_data:
+                data[key] = list(cap_handle_of(source_data, side))
+            else:
+                _pop(data, key)
         for key in corner_keys:
             if key in source_data:
                 data[key] = source_data[key]
@@ -2614,6 +2937,126 @@ def _crossing_ranges(own, others):
             for x in range(len(own))]
 
 
+class _PlainPoint(object):
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+
+class _PlainNode(object):
+    def __init__(self, x, y, kind, data, smooth):
+        self.position = _PlainPoint(x, y)
+        self.type = kind
+        self.userData = data
+        self.smooth = smooth
+
+
+class _PlainPath(object):
+    def __init__(self, nodes, closed, attributes):
+        self.nodes = nodes
+        self.closed = closed
+        self.attributes = attributes
+        self.locked = False
+
+
+def _path_area(path, items=None):
+    """Signed area of the on-curve polygon. Positive runs counter-clockwise.
+    An open path is closed for the sum, so a straight stem is zero."""
+    if items is None:
+        points = [xy(node) for node in path.nodes if node.type != OFFCURVE]
+    else:
+        points = [point for _, kind, point, _ in items if kind != OFFCURVE]
+    if len(points) < 3:
+        return 0.0
+    return _area(points)
+
+
+def _copied_data(node):
+    if node.type == OFFCURVE:
+        return {}
+    raw = node_data(node)
+    copied = {}
+    for key, value in raw.items():
+        copied[key] = list(value) if isinstance(value, (list, tuple)) else value
+    return copied
+
+
+def _reversed_stroke(path):
+    """The same stroke walked the other way, without touching `path`.
+
+    A counter-clockwise path is built from this. The curve fit follows the
+    path's order, so the two directions would otherwise bow differently; the
+    clockwise one is what an unreversed stroke already uses.
+    """
+    try:
+        nodes = list(path.nodes)
+        attributes = dict(path.attributes)
+        closed = bool(path.closed)
+    except (AttributeError, TypeError):
+        return None
+    on_curve = [index for index, node in enumerate(nodes) if node.type != OFFCURVE]
+    if len(on_curve) < 2:
+        return None
+    following = {}
+    pairs = zip(on_curve, on_curve[1:] + ([on_curve[0]] if closed else []))
+    for start, end in pairs:
+        following[start] = nodes[end].type
+    cloned = []
+    for index in range(len(nodes) - 1, -1, -1):
+        node = nodes[index]
+        if node.type == OFFCURVE:
+            kind = OFFCURVE
+        elif not closed and index == on_curve[-1]:
+            kind = LINE  # the new start of an open path has no segment arriving
+        else:
+            kind = following.get(index, LINE)
+        cloned.append(_PlainNode(xy(node)[0], xy(node)[1], kind, _copied_data(node),
+                                 bool(getattr(node, 'smooth', False))))
+    clone = _PlainPath(cloned, closed, attributes)
+    clone._from_reverse = True
+    reverse_stroke_data(clone)
+    return clone
+
+
+def _aligned_curves(contours, replacement):
+    """`replacement` rotated onto `contours` when it is the same corners.
+
+    The clockwise walk can start on another piece. It is the same outline when
+    every corner coincides and the pieces around it are the same kind; only
+    the handles differ. Anything else is left as built."""
+    if len(contours) != len(replacement):
+        return None
+    used = set()
+    aligned = []
+    for contour in contours:
+        kinds = [kind for kind, _ in contour]
+        start = contour[0][1][0]
+        found = None
+        for index, other in enumerate(replacement):
+            if index in used or len(other) != len(contour):
+                continue
+            for shift in range(len(other)):
+                rotated = other[shift:] + other[:shift]
+                if [kind for kind, _ in rotated] != kinds:
+                    continue
+                origin = rotated[0][1][0]
+                if abs(origin[0] - start[0]) > 0.5 or abs(origin[1] - start[1]) > 0.5:
+                    continue
+                ends = [piece[1][-1] for piece in contour]
+                other_ends = [piece[1][-1] for piece in rotated]
+                if any(min(abs(a[0]-b[0]) + abs(a[1]-b[1]) for b in other_ends) > 0.5
+                       for a in ends):
+                    continue
+                found = list(rotated)
+                used.add(index)
+                break
+            if found is not None:
+                break
+        if found is None:
+            return None
+        aligned.append(found)
+    return aligned
+
+
 def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=False):
     """(segments, cached geometry, original-node map) of a path; with
     `base_only` its outline before any crossing rounding: (contours, report,
@@ -2630,6 +3073,12 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
             cap_curves = (cap_curve_of(path, False) if cap_curve_enabled(path, False) else None,
                           cap_curve_of(path, True) if cap_curve_enabled(path, True) else None)
             tangents = {key: cap_tangent_of(path, *key) for key in CAP_TANGENT_KEYS}
+            on_curve = _on_curve(items, closed)
+            cap_handles = {}
+            if on_curve and not closed:
+                for at_end, entry in ((False, on_curve[0]), (True, on_curve[-1])):
+                    cap_handles[at_end] = tuple(cap_handle_of(entry[3], side)
+                                                for side in ('left', 'right'))
         with PROFILE.section('  inputs: virtual nodes'):
             specs = virtual_nodes(path, len(source_segments), items)
         with PROFILE.section('  inputs: width profile'):
@@ -2694,7 +3143,8 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                tuple(right_map) if independent else (),
                tuple(None if c is None else tuple(sorted(c.items())) for c in corners),
                tuple(source_offsets), tuple(source_handles), bevels, crossing, fold_rounds,
-               shears, tuple(sorted(tangents.items())))
+               shears, tuple(sorted(tangents.items())),
+               tuple(sorted((end, pair) for end, pair in cap_handles.items())))
 
     def compute():
         collected, edges, cap_points = [], {}, {}
@@ -2741,6 +3191,25 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                                             cap_points.get('corners'), tangents)
                        if angle is not None]
             contours = aim_cap_handles(contours, targets)
+        if any(abs(value) > 1e-12 for pair in cap_handles.values() for delta in pair
+               for value in delta):
+            shifts = [(corner, inward, cap_handles[at_end][0 if side == 'left' else 1])
+                      for at_end, side, corner, inward, _ in _cap_tangent_targets(
+                          path, caps, segments, cap_points.get('corners'), tangents)
+                      if cap_handles[at_end][0 if side == 'left' else 1] != (0.0, 0.0)]
+            contours = offset_cap_handles(contours, shifts)
+        # The fit follows path order. A counter-clockwise path (a vertical flip
+        # reverses this shoulder, a horizontal one does not, so both flips leave
+        # it reversed) is built from its clockwise walk instead, which is the
+        # mirror of the stroke it was copied from. Handles and reports stay on
+        # this path's own nodes.
+        if _path_area(path, items) > 0 and not getattr(path, '_from_reverse', False):
+            turned = _reversed_stroke(path)
+            if turned is not None:
+                other = _gathered_outline(turned, defaults, path_nodes(turned), (), True, False)
+                aligned = _aligned_curves(contours, other[0])
+                if aligned is not None:
+                    contours = aligned
         crossings = contour_crossings(contours, holes_only=False) if look else ()
         layout = tuple(((first[0], first[1]), (second[0], second[1]))
                        for _, first, second, _ in crossings)
@@ -3289,7 +3758,8 @@ def _source_values(path, defaults, key=None):
     Glyphs once per edit of the glyph (by `key`) instead of once per instance:
     {'width', 'height', 'nodes': {position: (w, h, offset, rotation, corner
     spec or None, left offset, right offset, 4 corner handles, join, bevel angle,
-    (width, height) after a bevel or None, miter limit or None)}}."""
+    (width, height) after a bevel or None, miter limit or None, fold rounding,
+    shear, cap-handle shifts)}}."""
     if key is not None:
         key = ('values',) + tuple(key)
         with _CACHE_LOCK:
@@ -3310,7 +3780,8 @@ def _source_values(path, defaults, key=None):
             corner_handle_of(data, 'left', True), corner_handle_of(data, 'left', False),
             corner_handle_of(data, 'right', True), corner_handle_of(data, 'right', False),
             join_of(data), bevel_angle_of(data), _after_size(data, base_w, base_h),
-            miter_limit_of(data), fold_round_of(data), shear_of(data))
+            miter_limit_of(data), fold_round_of(data), shear_of(data),
+            cap_handle_of(data, 'left'), cap_handle_of(data, 'right'))
     values = {'width': base_w, 'height': base_h, 'nodes': nodes}
     if key is not None:
         _remember(_SOURCE_OUTLINES, _SOURCE_OUTLINES_SIZE, key, values)
@@ -3639,7 +4110,7 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
             nodes = [(entry['nodes'][position], factor) for entry, factor in values]
             # (w, h, offset, rotation, corner spec or None, 2 offsets, 4 handles, join,
             #  bevel angle, (w, h) after a bevel or None, miter limit or None,
-            #  fold rounding or None, shear or None)
+            #  fold rounding or None, shear or None, 2 cap-handle shifts)
             node.userData[SCALE_KEY] = sum(f * v[0] for v, f in nodes) / base_w * 100.0
             node.userData[HEIGHT_SCALE_KEY] = sum(f * v[1] for v, f in nodes) / base_h * 100.0
             node.userData[OFFSET_KEY] = sum(f * v[2] for v, f in nodes)
@@ -3650,6 +4121,11 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
                          sum(f * v[slot][1] for v, f in nodes)]
                 # Absent means (0, 0): skip a write per node and key where no
                 # master moves its outline corners (most strokes).
+                if value != [0.0, 0.0] or key in node.userData:
+                    node.userData[key] = value
+            for slot, key in ((17, CAP_HANDLE_KEYS['left']), (18, CAP_HANDLE_KEYS['right'])):
+                value = [sum(f * v[slot][0] for v, f in nodes),
+                         sum(f * v[slot][1] for v, f in nodes)]
                 if value != [0.0, 0.0] or key in node.userData:
                     node.userData[key] = value
             node.userData[ROTATION_KEY] = _blend_angles([(v[3], f) for v, f in nodes])
