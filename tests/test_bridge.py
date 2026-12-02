@@ -90,18 +90,47 @@ class BridgeTests(unittest.TestCase):
 
     def test_cap_tangent_holds_its_angle_when_the_centerline_changes(self):
         path = self.falling_stroke()
-        path.attributes[bridge.CAP_TANGENT_KEYS[(False, 'right')]] = '90'
         path.nodes[1].position = types.SimpleNamespace(x=230, y=420)
+        plain = self.cap_controls(path)[(False, 'right')]
+        path.attributes[bridge.CAP_TANGENT_KEYS[(False, 'right')]] = '90'
         widget = self.cap_controls(path)[(False, 'right')]
-        self.assertAlmostEqual(widget['control'][0], widget['corner'][0])
+        # Toward vertical, and no further than the nib can absorb: this edit
+        # takes the edge off the stroke, so the handle does not arrive there.
+        self.assertLess(abs(widget['control'][0] - widget['corner'][0]),
+                        abs(plain['control'][0] - plain['corner'][0]))
         self.assertLess(widget['control'][1], widget['corner'][1])
 
     def test_cap_tangent_at_the_end_points_back_into_the_stroke(self):
         path = self.falling_stroke()
+        plain = self.cap_controls(path)[(True, 'left')]
         path.attributes[bridge.CAP_TANGENT_KEYS[(True, 'left')]] = 0
         widget = self.cap_controls(path)[(True, 'left')]
-        self.assertAlmostEqual(widget['control'][1], widget['corner'][1])
+        # The thin end cannot take the whole turn. The handle moves toward the
+        # horizontal and still points back into the stroke.
+        self.assertLess(abs(widget['control'][1] - widget['corner'][1]),
+                        abs(plain['control'][1] - plain['corner'][1]))
         self.assertGreater(widget['control'][0], widget['corner'][0])
+
+    def test_thin_hook_keeps_its_nib_when_the_cap_angle_belongs_to_a_wider_curve(self):
+        nodes = [Node(40, 429), Node(176, 429), Node(176, 130),
+                 Node(176, 21, 'offcurve'), Node(130, -50, 'offcurve'),
+                 Node(51, -120, 'curve')]
+        for node in nodes:
+            node.userData.clear()
+        path = Path(nodes)
+        path.attributes[bridge.CAP_END_KEY] = 'horizontal'
+        path.attributes[bridge.CAP_START_KEY] = 'flat'
+        path.attributes[bridge.CAP_TANGENT_KEYS[(True, 'right')]] = 56.2
+        from variable_stroke_core import cubic
+        centre = ((176.0, 130.0), (176.0, 21.0), (130.0, -50.0), (51.0, -120.0))
+        samples = [cubic(*centre, i / 80.0) for i in range(81)]
+        for contour in bridge.curves_for_path(path, bridge.StrokeDefaults(14, 13)):
+            for kind, points in contour:
+                if kind != 'cubic':
+                    continue
+                for i in range(1, 24):
+                    point = cubic(*points, i / 24.0)
+                    self.assertLess(min(math.dist(point, sample) for sample in samples), 9)
 
     def test_cap_tangent_with_a_curved_cap_and_a_moved_corner(self):
         path = self.falling_stroke()
@@ -1223,6 +1252,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(kinds[0]), 2)
         self.assertEqual(kinds[0], kinds[1])
 
+    def test_level_edge_a_hair_off_a_half_unit_stays_on_that_unit(self):
+        """Glyphs rounds to whole units, and the two sides of a half round apart."""
+        source = Path([Node(0, 0)])
+        contour = [('line', ((202.0, 790.5), (601.6, 790.499999591683))),
+                   ('line', ((601.6, 790.499999591683), (202.0, 777.5000000542776))),
+                   ('line', ((202.0, 777.5000000542776), (202.0, 790.5)))]
+        nodes = bridge.generated_paths(source, contours=[contour], upright=False)[0].nodes
+        self.assertEqual([bridge.xy(node)[1] for node in nodes], [790.5, 790.5, 777.5])
+        self.assertEqual(bridge.xy(nodes[1])[0], 601.6)
+
     def test_contour_ending_a_hair_off_its_start_gets_no_extra_node(self):
         source = Path([Node(0, 0)])
         contour = [('line', ((0, 0), (100, 0))), ('line', ((100, 0), (100, 100))),
@@ -2181,6 +2220,32 @@ class BridgeTests(unittest.TestCase):
         master.userData[bridge.MASTER_WIDTH_KEY] = 120
         self.assertEqual(bridge.stroke_width(path), 120)
         self.assertFalse(bridge.normalize_layer(layer, True) and bridge.has_width_override(path))
+
+    def test_intermediate_reset_interpolates_each_source_path(self):
+        a = Layer([Path([Node(0, 0), Node(1, 0)])])
+        b = Layer([Path([Node(0, 0), Node(1, 0)])])
+        target = Layer([Path([Node(0, 0), Node(1, 0)])])
+        a.master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 40,
+                                                   bridge.MASTER_HEIGHT_KEY: 20})
+        b.master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 100,
+                                                   bridge.MASTER_HEIGHT_KEY: 60})
+        b.paths[0].attributes[bridge.STROKE_WIDTH_KEY] = 120
+        target.master = types.SimpleNamespace(axes=[0])
+        target.attributes = {'coordinates': {'axis': 50}}
+        target.paths[0].attributes[bridge.STROKE_WIDTH_KEY] = 200
+        font = types.SimpleNamespace(axes=[types.SimpleNamespace(id='axis')])
+        target.parent = types.SimpleNamespace(parent=font, layers={'a': a, 'b': b})
+        class Instance:
+            def setFont_(self, value):
+                self.font = value
+            instanceInterpolations = {'a': 0.5, 'b': 0.5}
+        fake.GSInstance = Instance
+        try:
+            self.assertEqual(bridge.reset_width_overrides([target]), 1)
+            self.assertEqual(bridge.stroke_width(target.paths[0]), 80)
+            self.assertEqual(bridge.stroke_height(target.paths[0]), 40)
+        finally:
+            del fake.GSInstance
 
     def test_lowercase_glyphs_use_lowercase_defaults(self):
         master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 80,

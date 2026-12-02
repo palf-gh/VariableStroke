@@ -1515,15 +1515,18 @@ def _drop(store, keys):
             pass
 
 
-def _clear_stroke_groups(paths, groups):
+def _clear_stroke_groups(paths, groups, layer=None):
     """Clear the chosen setting groups on `paths`. Other settings stay."""
     groups = set(groups)
     path_keys, node_keys = [], []
     for key, _, _, on_path, on_node in _RESET_GROUPS:
         if key not in groups or key == 'virtual':
             continue
-        path_keys.extend(on_path)
+        if key != 'pathWidth' or layer is None:
+            path_keys.extend(on_path)
         node_keys.extend(on_node)
+    if 'pathWidth' in groups and layer is not None:
+        reset_width_overrides([layer], paths, include_disabled=True)
     for path in paths:
         _drop(path.attributes, path_keys)
         if 'virtual' in groups:
@@ -2423,9 +2426,9 @@ class VariableStrokeReset(object):
 
         def apply():
             _restore(self.snapshot)
-            for _, paths in self.targets:
+            for layer, paths in self.targets:
                 if paths:
-                    _clear_stroke_groups(paths, chosen)
+                    _clear_stroke_groups(paths, chosen, layer)
 
         self._quietly(apply)
         self._touch()
@@ -2465,7 +2468,7 @@ class VariableStrokeReset(object):
         for layer, paths in targets:
             if not paths:
                 continue
-            _with_changes(layer, lambda paths=paths: _clear_stroke_groups(paths, chosen))
+            _with_changes(layer, lambda paths=paths: _clear_stroke_groups(paths, chosen, layer))
             _invalidate(layer, paths)
 
     def _closed(self, sender):
@@ -3671,7 +3674,8 @@ class VariableStrokeTool(SelectTool):
             field.enable(editable)
         group.widthField.set(('%g' % bases[0]) if _same(bases) else '')
         group.heightField.set(('%g' % round(heights[0], 2)) if _same(heights) else '')
-        group.widthReset.enable(any(overridden) or any(height_overridden))
+        group.widthReset.enable(editable and (any(overridden) or any(height_overridden) or
+                                bool(getattr(layer, 'attributes', {}).get('coordinates'))))
         group.eyedropper.enable(self._sampling or
                                 (active and layer is not None and
                                  any(enabled(path) for path in self._selected_paths(layer))))
@@ -4371,7 +4375,7 @@ class VariableStrokeTool(SelectTool):
             return
         layer.beginChanges()
         try:
-            reset_width_overrides([_Only(layer, paths)])
+            reset_width_overrides([layer], paths)
         finally:
             layer.endChanges()
         _invalidate(layer, paths)

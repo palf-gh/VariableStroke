@@ -12,7 +12,8 @@ from variable_stroke_core import (outline_curves, joined_outline, contour_crossi
                                   crossing_loops, ellipse_nib_edges, sub, add, mul,
                                   _area, _flat_piece, _reverse, _piece_tangent,
                                   move_outline_vertices, shear_outline_vertices, settle_ribbon,
-                                  aim_cap_handles, offset_cap_handles, cap_side_handle, length,
+                                  aim_cap_handles, limit_cap_handles, offset_cap_handles,
+                                  cap_side_handle, length,
                                   cubic_derivative,
                                   outline_direction_at_vertex, DEFAULT_CAP_CURVE)
 import width_profile
@@ -3228,11 +3229,21 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                 cap_points['corners'] = _moved_cap_corners(cap_points['corners'],
                                                            before, edges)
         if any(value is not None for value in tangents.values()):
-            targets = [(corner, inward, angle) for _, _, corner, inward, angle in
-                       _cap_tangent_targets(path, caps, segments,
-                                            cap_points.get('corners'), tangents)
-                       if angle is not None]
-            contours = aim_cap_handles(contours, targets)
+            aimed = [(at_end, corner, inward, angle)
+                     for at_end, _, corner, inward, angle in
+                     _cap_tangent_targets(path, caps, segments,
+                                          cap_points.get('corners'), tangents)
+                     if angle is not None]
+            before_aim = contours
+            contours = aim_cap_handles(contours, [(corner, inward, angle)
+                                                  for _, corner, inward, angle in aimed])
+            # A page angle tuned on a wide master swings a long thin edge off
+            # its nib. Keep the turn only as far as a quarter of the half-nib.
+            limits = []
+            for at_end, corner, inward, _ in aimed:
+                nib = segments[-1][3] if at_end else segments[0][2]
+                limits.append((corner, inward, 0.25 * min(abs(nib[0]), abs(nib[1])) / 2.0))
+            contours = limit_cap_handles(contours, before_aim, limits)
         if any(abs(value) > 1e-12 for pair in cap_handles.values() for delta in pair
                for value in delta):
             shifts = [(corner, inward, cap_handles[at_end][0 if side == 'left' else 1])
@@ -3341,6 +3352,23 @@ def _ink_counterclockwise(contours):
     return [_reverse(contour) for contour in contours] if ink < 0 else list(contours)
 
 
+def _stable_unit(value):
+    """A coordinate that is only rounding error away from a whole or half unit.
+
+    Glyphs quantizes outline points to whole units. 790.5 and a join that
+    landed at 790.4999996 are the same edge, but they round to 791 and 790,
+    so a level stroke comes out slanted.
+    """
+    nearest = round(value * 2.0) / 2.0
+    if abs(value - nearest) <= 1e-4:
+        return nearest
+    return value
+
+
+def _stable_point(point):
+    return (_stable_unit(point[0]), _stable_unit(point[1]))
+
+
 def generated_paths(path, defaults=None, contours=None, upright=True):
     """GSPaths of an outline. `upright` turns them as fonts expect (see
     _ink_counterclockwise); the preview keeps them as built, as Glyphs draws
@@ -3354,15 +3382,15 @@ def generated_paths(path, defaults=None, contours=None, upright=True):
         new_path = GSPath()
         new_path.attributes[OUTLINE_KEY] = True
         new_path.closed = True
-        start = contour[0][1][0]
+        start = _stable_point(contour[0][1][0])
         new_path.nodes.append(GSNode(start, LINE))
         for kind, points in contour:
             if kind == 'cubic':
-                new_path.nodes.append(GSNode(points[1], OFFCURVE))
-                new_path.nodes.append(GSNode(points[2], OFFCURVE))
-                new_path.nodes.append(GSNode(points[3], CURVE))
+                new_path.nodes.append(GSNode(_stable_point(points[1]), OFFCURVE))
+                new_path.nodes.append(GSNode(_stable_point(points[2]), OFFCURVE))
+                new_path.nodes.append(GSNode(_stable_point(points[3]), CURVE))
             else:
-                new_path.nodes.append(GSNode(points[1], LINE))
+                new_path.nodes.append(GSNode(_stable_point(points[1]), LINE))
         # Glyphs closes from its last node back to the first. No extra zero edge,
         # also where rounding left the contour's end a hair off its start (which
         # would give one master a node more than the others).
@@ -4286,16 +4314,57 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
 interpolate_widths = interpolate_layer  # earlier name
 
 
-def reset_width_overrides(layers):
-    """Let the paths in `layers` follow their master's default width again."""
+def _intermediate_widths(layer):
+    """Master interpolation at an intermediate layer, by path index, if available."""
+    try:
+        coordinates = layer.attributes.get('coordinates')
+        if not coordinates:
+            return None
+        glyph = layer.parent
+        font = glyph.parent
+        master = layer_master(layer)
+        from GlyphsApp import GSInstance
+        instance = GSInstance()
+        instance.setFont_(font)
+        instance.axes = [float(coordinates.get(axis.id, master.axes[i]))
+                         for i, axis in enumerate(font.axes)]
+        weights = dict(instance.instanceInterpolations)
+        sources = [(glyph.layers[master_id], float(weight))
+                   for master_id, weight in weights.items() if abs(float(weight)) > 1e-9]
+        if not sources:
+            return None
+        result = []
+        for index, path in enumerate(layer.paths):
+            parts = [(source.paths[index], weight) for source, weight in sources]
+            if any(len(other.nodes) != len(path.nodes) for other, _ in parts):
+                result.append(None)
+                continue
+            result.append((sum(stroke_width(other) * weight for other, weight in parts),
+                           sum(stroke_height(other) * weight for other, weight in parts)))
+        return result
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def reset_width_overrides(layers, paths=None, include_disabled=False):
+    """Reset widths to the master default or the intermediate interpolation."""
     count = 0
     for layer in layers:
-        for path in layer.paths:
-            if enabled(path) and (has_width_override(path) or has_height_override(path)):
+        interpolated = _intermediate_widths(layer)
+        selected = list(layer.paths) if paths is None else paths
+        for index, path in enumerate(layer.paths):
+            if not any(path is item for item in selected):
+                continue
+            if (include_disabled or enabled(path)) and (interpolated is not None or has_width_override(path) or has_height_override(path)):
+                if interpolated is not None and interpolated[index] is None:
+                    continue
                 migrate_path(path)
-                for key in (STROKE_WIDTH_KEY, STROKE_HEIGHT_KEY):
-                    if key in path.attributes:
-                        del path.attributes[key]
+                if interpolated is not None:
+                    path.attributes[STROKE_WIDTH_KEY], path.attributes[STROKE_HEIGHT_KEY] = interpolated[index]
+                else:
+                    for key in (STROKE_WIDTH_KEY, STROKE_HEIGHT_KEY):
+                        if key in path.attributes:
+                            del path.attributes[key]
                 count += 1
     return count
 

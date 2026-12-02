@@ -438,6 +438,33 @@ class GeometryTests(unittest.TestCase):
             progress = [p[0] for p in samples]
             self.assertTrue(all(b >= a for a, b in zip(progress, progress[1:])))
 
+    def test_bulging_ear_keeps_the_thin_stroke_on_its_nib(self):
+        """A corner trim must not aim a forward handle along the chord.
+
+        The thin 阝 ear bends about 60 degrees off its chord. Treating that
+        tangent as a backwards handle swells the inner edge to several times
+        the nib.
+        """
+        nib = (14, 13, 0)
+        segments = [
+            ('line', ((112, -120), (112, 730)), nib, nib),
+            ('line', ((112, 730), (306, 730)), nib, nib),
+            ('cubic', ((306, 730), (290, 643), (259, 534), (231, 466)), nib, nib),
+            ('cubic', ((231, 466), (334, 415), (342, 266), (242, 124)), nib, nib),
+        ]
+        contour = outline_curves(segments, cap_start='flat', cap_end='horizontal',
+                                 end_angle=100)[0]
+        centre = ((231.0, 466.0), (334.0, 415.0), (342.0, 266.0), (242.0, 124.0))
+        centre_samples = [cubic(*centre, i/80.0) for i in range(81)]
+        ear = next(points for kind, points in contour
+                   if kind == 'cubic' and abs(points[0][1]-124) < 2)
+        # The miter at the corner may stand off the centreline. The run of the
+        # edge has to stay on the nib (half of 14).
+        for i in range(2, 16):
+            point = cubic(*ear, i/16.0)
+            distance = min(math.dist(point, sample) for sample in centre_samples)
+            self.assertLess(distance, 8.2)
+
     def test_long_curve_line_miter_keeps_a_visible_turn(self):
         from variable_stroke_core import cubic, _bend_curve_endpoint
         nib = (240, 326, 0)

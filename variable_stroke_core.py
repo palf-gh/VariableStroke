@@ -103,6 +103,45 @@ def cap_side_handle(contours, corner, inward):
     return best[2]
 
 
+def limit_cap_handles(contours, before, targets):
+    """Pull an aimed cap handle back when it carries the edge off the stroke.
+
+    `targets` is [(corner, inward, allowance)]. The handle keeps the direction
+    and length from `aim_cap_handles` while the edge stays within `allowance`
+    of the curve it had before the aim: a wide nib absorbs the turn. A long
+    thin curve cannot, and the full-length handle would bow it to several
+    times its nib, so the aim is taken only as far as the allowance allows.
+    """
+    moved = [list(contour) for contour in contours]
+    for corner, inward, allowance in targets:
+        found = cap_side_handle(moved, corner, inward)
+        if found is None or allowance < 0.0:
+            continue
+        c, s, handle = found
+        kind, points = moved[c][s]
+        if kind != 'cubic' or s >= len(before[c]) or before[c][s][0] != 'cubic':
+            continue
+        original = before[c][s][1][handle]
+        aimed = points[handle]
+        if length(sub(aimed, original)) < 1e-6:
+            continue
+        reference = before[c][s][1]
+        current = list(points)
+        if _curve_gap(tuple(current), reference) <= allowance:
+            continue
+        lo, hi = 0.0, 1.0
+        for _ in range(14):
+            mid = (lo + hi) / 2.0
+            current[handle] = add(mul(original, 1.0 - mid), mul(aimed, mid))
+            if _curve_gap(tuple(current), reference) <= allowance:
+                lo = mid
+            else:
+                hi = mid
+        current[handle] = add(mul(original, 1.0 - lo), mul(aimed, lo))
+        moved[c][s] = (kind, tuple(current))
+    return moved
+
+
 def aim_cap_handles(contours, targets):
     """Turn the control point by which each side leaves a cap corner to an
     angle on the page, keeping its length.
@@ -2905,16 +2944,19 @@ def _cubic_interval(controls, t0, t1):
 def _bend_curve_endpoint(controls, at_end, target):
     """Keep a requested cut when an exact cubic continuation turns away from it.
 
-    While the end handle still points along the chord, it keeps its length (up
-    to 3/4 of the chord): shortening a long handle on a gently curving edge
-    pulls the whole edge inwards. A handle turned onto the chord is kept short.
+    A handle that still points forward along the chord keeps its own direction
+    and its length (up to 3/4 of the chord): shortening a long handle on a
+    gently curving edge pulls the whole edge inwards. A bulging curve's tangent
+    can sit well off that chord, and aiming the handle along the chord instead
+    swells the edge far past the nib. Only a handle pointing back along the
+    chord is turned onto it, and that one is kept short so it cannot loop.
     """
     p0, p1, p2, p3 = controls
     if at_end:
         chord = sub(target, p0)
         direction = unit(sub(p3, p2))
         limit = 0.75
-        if direction[0]*chord[0] + direction[1]*chord[1] < 0.5*length(chord):
+        if direction[0]*chord[0] + direction[1]*chord[1] <= 0.0:
             direction, limit = unit(chord), 0.4
         handle = min(max(length(sub(p3, p2)), 0.08*length(chord)),
                      limit*length(chord))
@@ -2922,7 +2964,7 @@ def _bend_curve_endpoint(controls, at_end, target):
     chord = sub(p3, target)
     direction = unit(sub(p1, p0))
     limit = 0.75
-    if direction[0]*chord[0] + direction[1]*chord[1] < 0.5*length(chord):
+    if direction[0]*chord[0] + direction[1]*chord[1] <= 0.0:
         direction, limit = unit(chord), 0.4
     handle = min(max(length(sub(p1, p0)), 0.08*length(chord)),
                  limit*length(chord))
@@ -3054,8 +3096,51 @@ def _bend_join_endpoint(controls, at_end, target):
     return tuple(add(mul(a, 1-weight), mul(b, weight)) for a, b in zip(shaped, straight))
 
 
+def _curve_gap(candidate, controls):
+    """How far `candidate` runs from the cubic `controls` (the extension past
+    its end is not part of that curve)."""
+    samples = [cubic(*controls, i/16.0) for i in range(1, 16)]
+    curve = [cubic(*candidate, i/64.0) for i in range(65)]
+    nearest = _nearest_along(samples, curve)
+    return max(min(_point_segment_distance(p, curve[j], curve[j+1])
+                   for j in (i-1, i) if 0 <= j < 64)
+               for p, i in zip(samples, nearest))
+
+
+def _fit_tangent_extension(controls, at_end, target):
+    """The same edge, extended along its end tangent to `target`.
+
+    None unless `target` lies on that tangent. Handle lengths are refitted to
+    the edge as it was, so a short miter does not swell the rest of a long
+    curve past its nib.
+    """
+    p0, p1, p2, p3 = controls
+    end = p3 if at_end else p0
+    tangent = unit(sub(p3, p2) if at_end else sub(p1, p0))
+    offset = sub(target, end)
+    along = offset[0]*tangent[0] + offset[1]*tangent[1]
+    across = abs(offset[0]*tangent[1] - offset[1]*tangent[0])
+    if (along <= 0 if at_end else along >= 0) or across > max(0.5, 0.02*abs(along)):
+        return None
+    d0, d1 = unit(sub(p1, p0)), unit(sub(p3, p2))
+    start, finish = (p0, target) if at_end else (target, p3)
+    samples = [cubic(*controls, i/16.0) for i in range(1, 16)]
+    us = [i/16.0 for i in range(1, 16)]
+    chord = length(sub(finish, start))
+    fitted = _handles(start, finish, d0, d1, samples, us, chord)
+    for _ in range(3):
+        lines = [cubic(*fitted, i/64.0) for i in range(65)]
+        us = [min(max(i/64.0, 1e-3), 1-1e-3) for i in _nearest_along(samples, lines)]
+        fitted = _handles(start, finish, d0, d1, samples, us, chord)
+    return fitted
+
+
 def _shaped_join_endpoint(controls, at_end, target):
     bent = _bend_curve_endpoint(controls, at_end, target)
+    extended = _fit_tangent_extension(controls, at_end, target)
+    if extended is not None and _curve_gap(extended, controls) + 0.25 < \
+            _curve_gap(bent, controls):
+        bent = extended
     original = controls[-1] if at_end else controls[0]
     source_chord = length(sub(controls[-1], controls[0]))
     if source_chord < EPS:
