@@ -43,6 +43,19 @@ class _ContourPen(object):
         self.current.append(('cubic', (self.point, tuple(first), tuple(second), point)))
         self.point = point
 
+    def qCurveTo(self, *points):
+        # PathOps can return quadratic segments even when its input was cubic.
+        # Convert each quadratic to a cubic for Glyphs' outline representation.
+        controls = [tuple(point) for point in points[:-1]]
+        end = tuple(points[-1]) if points[-1] is not None else self.start
+        for index, control in enumerate(controls):
+            target = (tuple((a + b) / 2.0 for a, b in zip(control, controls[index + 1]))
+                      if index + 1 < len(controls) else end)
+            start = self.point
+            first = tuple(a + (b - a) * 2.0 / 3.0 for a, b in zip(start, control))
+            second = tuple(a + (b - a) * 2.0 / 3.0 for a, b in zip(target, control))
+            self.curveTo(first, second, target)
+
     def closePath(self):
         if self.current is None:
             return

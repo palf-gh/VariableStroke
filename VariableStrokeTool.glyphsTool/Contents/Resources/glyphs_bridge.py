@@ -3343,13 +3343,17 @@ def _outline_paths(path, defaults, items, upright=False):
     return copies
 
 
-def _ink_counterclockwise(contours):
-    """Contours turned so the ink runs counter-clockwise (outer contours
-    counter-clockwise, counters clockwise), as Glyphs and font formats expect.
-    A stroke is built along its left side first, which runs clockwise."""
+def _ink_clockwise(contours):
+    """Use Glyphs' clockwise outer contours and counter-clockwise counters.
+
+    Reversing self-crossing strokes to counter-clockwise makes Glyphs discard
+    their enclosed white loops while preparing preview and export paths.
+    Keep the entire stroke oriented together so its counters retain their
+    opposite direction and separate strokes have consistent winding.
+    """
     ink = sum(_area([point for piece in contour for _, point in _flat_piece(piece, 8)[:-1]])
               for contour in contours if contour)
-    return [_reverse(contour) for contour in contours] if ink < 0 else list(contours)
+    return [_reverse(contour) for contour in contours] if ink > 0 else list(contours)
 
 
 def _stable_unit(value):
@@ -3370,13 +3374,13 @@ def _stable_point(point):
 
 
 def generated_paths(path, defaults=None, contours=None, upright=True):
-    """GSPaths of an outline. `upright` turns them as fonts expect (see
-    _ink_counterclockwise); the preview keeps them as built, as Glyphs draws
+    """GSPaths of an outline. `upright` turns them as Glyphs expects (see
+    _ink_clockwise); the preview keeps them as built, as Glyphs draws
     the overlaps of counter-clockwise outlines merged, and while editing the
     stroke parts are easier to follow apart."""
     result = []
     contours = curves_for_path(path, defaults) if contours is None else contours
-    for contour in (_ink_counterclockwise(contours) if upright else contours):
+    for contour in (_ink_clockwise(contours) if upright else contours):
         if not contour:
             continue
         new_path = GSPath()

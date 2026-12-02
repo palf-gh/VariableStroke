@@ -1281,7 +1281,7 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(bridge.is_outline(layer.paths[0]))
         self.assertEqual(bridge.drop_empty_segments(layer), 0)
 
-    def test_outlines_run_counterclockwise_with_clockwise_counters(self):
+    def test_outlines_run_clockwise_with_counterclockwise_counters(self):
         def area(path):
             points = [(node.position.x, node.position.y) for node in path.nodes]
             return sum(x0*y1 - x1*y0 for (x0, y0), (x1, y1) in
@@ -1296,7 +1296,7 @@ class BridgeTests(unittest.TestCase):
             return path
         for nodes in ([(0, 0), (0, 100)], [(0, 100), (0, 0)], [(0, 0), (100, 50)]):
             outline = bridge.generated_paths(stroke(nodes, False))
-            self.assertGreater(area(outline[0]), 0)
+            self.assertLess(area(outline[0]), 0)
         # The preview keeps the outline as built: Glyphs would draw counter-
         # clockwise overlaps merged while editing.
         preview = Layer([stroke([(0, 0), (0, 100)], False)])
@@ -1304,13 +1304,13 @@ class BridgeTests(unittest.TestCase):
         self.assertLess(area(preview.paths[0]), 0)
         converted = Layer([stroke([(0, 0), (0, 100)], False)])
         bridge.expand_layer(converted, glyph_on=True, upright=True)
-        self.assertGreater(area(converted.paths[0]), 0)
+        self.assertLess(area(converted.paths[0]), 0)
         square = [(0, 0), (100, 0), (100, 100), (0, 100)]
         for nodes in (square, list(reversed(square))):
             areas = sorted(area(p) for p in bridge.generated_paths(stroke(nodes, True)))
-            self.assertLess(areas[0], 0)  # the counter
-            self.assertGreater(areas[1], 0)
-            self.assertGreater(abs(areas[1]), abs(areas[0]))  # the outer contour
+            self.assertLess(areas[0], 0)  # the outer contour
+            self.assertGreater(areas[1], 0)  # the counter
+            self.assertGreater(abs(areas[0]), abs(areas[1]))
 
     def test_size_after_a_cut_corner_has_handles(self):
         path = Path([Node(0, 100), Node(0, 0), Node(200, 0)])
@@ -1936,6 +1936,63 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(union_layer_outlines(layer), 1)
         self.assertEqual(len(layer.paths), 1)
         self.assertTrue(layer.paths[0].attributes.get(bridge.OUTLINE_KEY))
+
+    def test_self_crossing_stroke_keeps_clockwise_outline(self):
+        from variable_stroke_core import _winding
+        points = [(112, -120), (112, 730), (306, 730), (290, 643),
+                  (259, 534), (231, 466), (334, 415), (342, 266), (242, 124)]
+        nodes = [Node(x, y, kind='offcurve' if i in (3, 4, 6, 7) else
+                      'curve' if i in (5, 8) else 'line')
+                 for i, (x, y) in enumerate(points)]
+        for node in nodes:
+            node.userData.clear()
+        source = Path(nodes)
+        layer = Layer([source])
+        layer.master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 165,
+                                                        bridge.MASTER_HEIGHT_KEY: 140})
+        source.attributes[bridge.STROKE_WIDTH_KEY] = 145
+        source.attributes[bridge.CAP_END_KEY] = 'horizontal'
+        contours = bridge.curves_for_path(source)
+        oriented = bridge._ink_clockwise(contours)
+        polygons = [[p for piece in c for _, p in bridge._flat_piece(piece, 30)[:-1]]
+                    for c in oriented]
+        self.assertLess(sum(bridge._area(polygon) for polygon in polygons), 0)
+        self.assertEqual(_winding(polygons, (195, 640)), 0)
+        self.assertNotEqual(_winding(polygons, (100, 600)), 0)
+        self.assertEqual(len(bridge.generated_paths(source, contours=contours)), 1)
+        self.assertEqual(len(layer.paths), 1)
+
+    def test_export_union_converts_quadratic_segments(self):
+        from outline_union import _ContourPen
+        pen = _ContourPen()
+        pen.moveTo((0, 0))
+        pen.qCurveTo((30, 60), (90, 0))
+        pen.closePath()
+        kind, points = pen.contours[0][0]
+        self.assertEqual(kind, 'cubic')
+        self.assertEqual(points, ((0, 0), (20, 40), (50, 40), (90, 0)))
+
+    def test_export_union_preserves_counter(self):
+        from outline_union import _pathops, union_layer_outlines
+        try:
+            _pathops()
+        except ImportError:
+            self.skipTest('Skia PathOps binary is unavailable on this platform')
+        def rectangle(points):
+            return [('line', (points[i], points[(i + 1) % len(points)]))
+                    for i in range(len(points))]
+        outer = rectangle([(0, 0), (200, 0), (200, 200), (0, 200)])
+        inner = rectangle([(50, 50), (50, 150), (150, 150), (150, 50)])
+        other = rectangle([(175, 75), (225, 75), (225, 125), (175, 125)])
+        source = Path()
+        paths = bridge.generated_paths(source, contours=[outer, inner])
+        paths += bridge.generated_paths(source, contours=[other])
+        layer = Layer(paths)
+        union_layer_outlines(layer)
+        self.assertEqual(len(layer.paths), 2)
+        areas = [bridge._path_area(path) for path in layer.paths]
+        self.assertTrue(any(area > 0 for area in areas))
+        self.assertTrue(any(area < 0 for area in areas))
 
     def test_open_cubic(self):
         path = Path([Node(0, 0), Node(0, 50, 'offcurve'),
