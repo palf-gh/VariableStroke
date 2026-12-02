@@ -2224,7 +2224,9 @@ class BridgeTests(unittest.TestCase):
     def test_intermediate_reset_interpolates_each_source_path(self):
         a = Layer([Path([Node(0, 0), Node(1, 0)])])
         b = Layer([Path([Node(0, 0), Node(1, 0)])])
-        target = Layer([Path([Node(0, 0), Node(1, 0)])])
+        # Intermediate outlines may have different node counts; path widths
+        # still correspond by path index.
+        target = Layer([Path([Node(0, 0), Node(0.5, 0), Node(1, 0)])])
         a.master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 40,
                                                    bridge.MASTER_HEIGHT_KEY: 20})
         b.master = types.SimpleNamespace(userData={bridge.MASTER_WIDTH_KEY: 100,
@@ -2233,7 +2235,8 @@ class BridgeTests(unittest.TestCase):
         target.master = types.SimpleNamespace(axes=[0])
         target.attributes = {'coordinates': {'axis': 50}}
         target.paths[0].attributes[bridge.STROKE_WIDTH_KEY] = 200
-        font = types.SimpleNamespace(axes=[types.SimpleNamespace(id='axis')])
+        font = types.SimpleNamespace(axes=[types.SimpleNamespace(axisId='axis')],
+                                     masters={'a': a.master, 'b': b.master})
         target.parent = types.SimpleNamespace(parent=font, layers={'a': a, 'b': b})
         class Instance:
             def setFont_(self, value):
@@ -2242,7 +2245,7 @@ class BridgeTests(unittest.TestCase):
         fake.GSInstance = Instance
         try:
             self.assertEqual(bridge.reset_width_overrides([target]), 1)
-            self.assertEqual(bridge.stroke_width(target.paths[0]), 80)
+            self.assertEqual(bridge.stroke_width(target.paths[0]), 70)
             self.assertEqual(bridge.stroke_height(target.paths[0]), 40)
         finally:
             del fake.GSInstance

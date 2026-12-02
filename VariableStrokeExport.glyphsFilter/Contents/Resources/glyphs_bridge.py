@@ -4315,7 +4315,7 @@ interpolate_widths = interpolate_layer  # earlier name
 
 
 def _intermediate_widths(layer):
-    """Master interpolation at an intermediate layer, by path index, if available."""
+    """Blend the masters' default width and height at an intermediate layer."""
     try:
         coordinates = layer.attributes.get('coordinates')
         if not coordinates:
@@ -4326,23 +4326,18 @@ def _intermediate_widths(layer):
         from GlyphsApp import GSInstance
         instance = GSInstance()
         instance.setFont_(font)
-        instance.axes = [float(coordinates.get(axis.id, master.axes[i]))
+        instance.axes = [float(coordinates.get(axis.axisId, master.axes[i]))
                          for i, axis in enumerate(font.axes)]
         weights = dict(instance.instanceInterpolations)
-        sources = [(glyph.layers[master_id], float(weight))
-                   for master_id, weight in weights.items() if abs(float(weight)) > 1e-9]
+        sources = [(master_defaults(font.masters[master_id], layer_is_lowercase(layer)),
+                    float(weight)) for master_id, weight in weights.items()
+                   if abs(float(weight)) > 1e-9]
         if not sources:
             return None
-        result = []
-        for index, path in enumerate(layer.paths):
-            parts = [(source.paths[index], weight) for source, weight in sources]
-            if any(len(other.nodes) != len(path.nodes) for other, _ in parts):
-                result.append(None)
-                continue
-            result.append((sum(stroke_width(other) * weight for other, weight in parts),
-                           sum(stroke_height(other) * weight for other, weight in parts)))
-        return result
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return (sum(defaults.width * weight for defaults, weight in sources),
+                sum((defaults.height if defaults.height is not None else DEFAULT_WIDTH) * weight
+                    for defaults, weight in sources))
+    except (ImportError, AttributeError, KeyError, IndexError, TypeError, ValueError):
         return None
 
 
@@ -4353,14 +4348,12 @@ def reset_width_overrides(layers, paths=None, include_disabled=False):
         interpolated = _intermediate_widths(layer)
         selected = list(layer.paths) if paths is None else paths
         for index, path in enumerate(layer.paths):
-            if not any(path is item for item in selected):
+            if not any(path == item for item in selected):
                 continue
             if (include_disabled or enabled(path)) and (interpolated is not None or has_width_override(path) or has_height_override(path)):
-                if interpolated is not None and interpolated[index] is None:
-                    continue
                 migrate_path(path)
                 if interpolated is not None:
-                    path.attributes[STROKE_WIDTH_KEY], path.attributes[STROKE_HEIGHT_KEY] = interpolated[index]
+                    path.attributes[STROKE_WIDTH_KEY], path.attributes[STROKE_HEIGHT_KEY] = interpolated
                 else:
                     for key in (STROKE_WIDTH_KEY, STROKE_HEIGHT_KEY):
                         if key in path.attributes:

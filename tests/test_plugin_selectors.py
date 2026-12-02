@@ -111,6 +111,69 @@ class SelectorTests(unittest.TestCase):
                 namespace['_refresh_ui'](inspector)
                 self.assertEqual(inspector.called, [(tab, argc)])
 
+    def test_refresh_updates_reset_button_when_switching_to_intermediate(self):
+        module = ast.parse(PLUGIN.read_text())
+        plugin = next(node for node in module.body if isinstance(node, ast.ClassDef)
+                      and node.name == 'VariableStrokeTool')
+        names = {'_refresh_ui', '_show_stroke_row'}
+        methods = [ast.FunctionDef(name=node.name, args=node.args, body=node.body,
+                                   decorator_list=[], returns=None)
+                   for node in plugin.body if isinstance(node, ast.FunctionDef)
+                   and node.name in names]
+        namespace = {'glyph_enabled': lambda glyph: True, 'plain_fill': lambda path: False,
+                     'stroke_width': lambda path: 40, 'stroke_height': lambda path: 40,
+                     'has_width_override': lambda path: False,
+                     'has_height_override': lambda path: False,
+                     '_same': lambda values: True, 'enabled': lambda path: True,
+                     'NSColor': types.SimpleNamespace(labelColor=lambda: None,
+                                                      secondaryLabelColor=lambda: None),
+                     '_loc': lambda en, ja: en}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
+                     str(PLUGIN), 'exec'), namespace)
+
+        class Control:
+            def enable(self, value): self.enabled = value
+            def set(self, value): pass
+            def getNSButton(self): return self
+            def getNSTextField(self): return self
+            def setState_(self, value): pass
+            def setTextColor_(self, value): pass
+        group = types.SimpleNamespace(**{name: Control() for name in
+            ('enableStroke', 'widthField', 'heightField', 'widthReset',
+             'eyedropper', 'sampleStatus')})
+        group.virtualTab = object()
+        path = object()
+        glyph = object()
+        master = types.SimpleNamespace(parent=glyph, selection=[], attributes={})
+        intermediate = types.SimpleNamespace(parent=glyph, selection=[],
+                                             attributes={'coordinates': {'a01': 50}})
+        class Inspector:
+            _updating_ui = False
+            _live = None
+            _last_ui_state = None
+            _tab = 'virtual'
+            _virtual_adding = False
+            _virtual_error = ''
+            _sampling = False
+            _sample_error = ''
+            _fields = {}
+            infoBoxWindow = types.SimpleNamespace(group=group)
+            layer = master
+            _show_stroke_row = namespace['_show_stroke_row']
+            def _is_current(self): return True
+            def _layer(self): return self.layer
+            def _target_paths(self, layer, selected): return [path]
+            def _selected_paths(self, layer, selected=None): return []
+            def _virtual_current(self, layer): return None, None
+            def _show_path_kind(self, *args): pass
+            def _show_virtual_tab(self, *args): pass
+        inspector = Inspector()
+        namespace['_refresh_ui'](inspector)
+        self.assertTrue(group.widthReset.enabled)
+        inspector.layer = intermediate
+        namespace['_refresh_ui'](inspector)
+        self.assertTrue(group.widthReset.enabled)
+
     def test_position_field_accepts_overlap_values(self):
         module = ast.parse(PLUGIN.read_text())
         parser = next(node for node in module.body if isinstance(node, ast.FunctionDef)

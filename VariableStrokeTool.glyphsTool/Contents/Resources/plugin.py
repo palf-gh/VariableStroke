@@ -3674,8 +3674,7 @@ class VariableStrokeTool(SelectTool):
             field.enable(editable)
         group.widthField.set(('%g' % bases[0]) if _same(bases) else '')
         group.heightField.set(('%g' % round(heights[0], 2)) if _same(heights) else '')
-        group.widthReset.enable(editable and (any(overridden) or any(height_overridden) or
-                                bool(getattr(layer, 'attributes', {}).get('coordinates'))))
+        group.widthReset.enable(editable)
         group.eyedropper.enable(self._sampling or
                                 (active and layer is not None and
                                  any(enabled(path) for path in self._selected_paths(layer))))
