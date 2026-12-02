@@ -1163,36 +1163,64 @@ def _moved_section(spec, start, end):
     return changed
 
 
-def _virtual_at_home(spec):
-    """True when a virtual node already sits at the middle of its segment."""
-    if abs(float(spec['t']) - 0.5) > 1e-9:
-        return False
-    if spec.get('mode') != 'section':
-        return True
+# What a Shift-drag stores on a node: the corner slid along the edge, the
+# curve handles adjusted afterwards, and the free position of a cap control.
+_OUTLINE_HANDLE_KEYS = ((CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY) +
+                        CORNER_HANDLE_KEYS + tuple(CAP_HANDLE_KEYS.values()))
+
+
+def _outline_handles_shifted(data):
+    """True when a node keeps a Shift-drag of its outline corner, curve, or cap handle."""
+    return any(key in data for key in _OUTLINE_HANDLE_KEYS)
+
+
+def _clear_outline_handles(node):
+    """Put a node's Shift-dragged outline corner, curve, and cap handles back."""
+    data = node.userData
+    for key in _OUTLINE_HANDLE_KEYS:
+        try:
+            del data[key]
+        except (KeyError, TypeError):
+            pass
+
+
+def _cap_end_keys(path, node):
+    """Path attributes of the cap handles on this open-path end, or nothing."""
+    if path is None or getattr(path, 'closed', False):
+        return ()
+    on_curve = [item for item in path.nodes if getattr(item, 'type', None) != OFFCURVE]
+    if not on_curve:
+        return ()
+    keys = []
+    if on_curve[0] is node:
+        keys.append(CAP_START_CURVE_KEY)
+        keys.extend(CAP_TANGENT_KEYS[(False, side)] for side in ('left', 'right'))
+    if on_curve[-1] is node:
+        keys.append(CAP_END_CURVE_KEY)
+        keys.extend(CAP_TANGENT_KEYS[(True, side)] for side in ('left', 'right'))
+    return tuple(keys)
+
+
+def _cap_handles_shifted(path, node):
+    """True when this end keeps a dragged cap direction or curve."""
     try:
-        return (int(spec['endSegment']) == int(spec['segment']) and
-                abs(float(spec['endT']) - 0.75) < 1e-9)
-    except (KeyError, TypeError, ValueError):
+        attributes = path.attributes
+    except AttributeError:
         return False
+    return any(key in attributes for key in _cap_end_keys(path, node))
 
 
-def _reset_virtual_position(spec):
-    """Put a dragged virtual node back at the middle of its segment.
-
-    A section's far end returns a quarter of that same segment further on.
-    Anchors that still name the segment it was dragged onto are dropped, so
-    they bind again where it lands. Width, side and direction stay."""
-    changed = dict(spec)
-    segment = spec['segment']
-    changed['t'] = 0.5
-    if spec.get('mode') != 'section':
-        return changed
-    if spec.get('endSegment') != segment:
-        changed.pop('endAnchorStart', None)
-        changed.pop('endAnchorEnd', None)
-    changed['endSegment'] = segment
-    changed['endT'] = 0.75
-    return changed
+def _clear_cap_handles(path, node):
+    """Put a cap's direction and curve controls back where the stroke draws them."""
+    try:
+        attributes = path.attributes
+    except AttributeError:
+        return
+    for key in _cap_end_keys(path, node):
+        try:
+            del attributes[key]
+        except (KeyError, TypeError):
+            pass
 
 
 def _set_virtual_mode(path, spec):
@@ -1967,10 +1995,13 @@ class VariableStrokeTool(SelectTool):
                                   sizeStyle='small')
         node.shearField = SteppingEditText((201, 48, 43, 19), sizeStyle='small')
         node.shearUnit = TextBox((246, 52, 10, 14), '°', sizeStyle='small')
-        node.foldRoundHint = TextBox((266, 52, 330, 14),
+        node.foldRoundHint = TextBox((266, 52, 270, 14),
                                      _loc('Fold round: tight smooth bends',
                                           '丸み：きついカーブのスムーズノード'),
                                      sizeStyle='small')
+        node.handleReset = ImageButton((548, 48, 18, 18), imageNamed='NSRefreshTemplate',
+                                       bordered=False,
+                                       callback=self.resetOutlineHandlesFromInspector_)
 
         caps = [{'imageObject': _cap_icon(value), 'width': 21} for value in CAP_VALUES]
         cap = group.capsTab = Group((0, TAB_TOP, -0, 72))
@@ -2054,13 +2085,11 @@ class VariableStrokeTool(SelectTool):
                              callback=self.virtualAddFromInspector_, sizeStyle='small')
         virtual.delete = Button((65, 0, 55, 20), _loc('Delete', '削除'),
                                 callback=self.virtualDeleteFromInspector_, sizeStyle='small')
-        virtual.reset = ImageButton((126, 1, 18, 18), imageNamed='NSRefreshTemplate',
-                                    callback=self.virtualResetFromInspector_)
-        virtual.mode = SegmentedButton((148, 0, 210, 20),
+        virtual.mode = SegmentedButton((126, 0, 210, 20),
                                        [{'title': _loc(english, japanese)}
                                         for _, english, japanese in VIRTUAL_MODE_TITLES],
                                        callback=self.virtualModeFromInspector_, sizeStyle='small')
-        virtual.side = SegmentedButton((362, 0, 108, 20),
+        virtual.side = SegmentedButton((340, 0, 130, 20),
                                        [{'title': _loc('Left', '左')},
                                         {'title': _loc('Right', '右')},
                                         {'title': _loc('Both', '両方')}],
@@ -2098,11 +2127,11 @@ class VariableStrokeTool(SelectTool):
 
         group.widthReset.getNSButton().setToolTip_(
             _loc('Follow the master default width and height', 'マスターの既定の幅・高さに戻す'))
-        virtual.reset.getNSButton().setToolTip_(_loc(
-            'Put this virtual node back at the middle of its segment. A section end returns '
-            'a quarter of the segment further on. Width and direction stay.',
-            'ずらした仮想ノードを、そのセグメントの中央に戻します。区間の先側はセグメントの'
-            '4分の1先に戻ります。太さと方向はそのままです。'))
+        node.handleReset.getNSButton().setToolTip_(_loc(
+            'Put the selected nodes\' shifted outline corners, curve handles, and cap '
+            'handles back where the stroke draws them. A cap keeps its shape.',
+            '選択したノードの、ずらした輪郭の角・カーブのハンドル・線端のハンドルを、'
+            'ストロークが描く位置に戻します。線端の種類はそのままです。'))
         group.settings.getNSButton().setToolTip_(
             _loc('Variable Stroke Settings…', '可変ストローク設定…'))
         group.eyedropper.getNSButton().setToolTip_(
@@ -2511,28 +2540,6 @@ class VariableStrokeTool(SelectTool):
             for layer, _ in reversed(siblings):
                 layer.endChanges()
         self._virtual_selected = None
-        self._last_ui_state = None
-        self._refresh_ui()
-        self._redraw()
-
-    def virtualResetFromInspector_(self, sender):
-        path, spec = self._virtual_current()
-        if spec is None or _virtual_at_home(spec):
-            return
-        siblings = [(layer, other) for layer, other in self._virtual_siblings(path)
-                    if any(item['id'] == spec['id'] for item in virtual_nodes(other))]
-        for layer, _ in siblings:
-            layer.beginChanges()
-        try:
-            for layer, other in siblings:
-                match = next(item for item in virtual_nodes(other) if item['id'] == spec['id'])
-                if _virtual_at_home(match):
-                    continue
-                if self._virtual_change(other, _reset_virtual_position(match)):
-                    _invalidate(layer, [other])
-        finally:
-            for layer, _ in reversed(siblings):
-                layer.endChanges()
         self._last_ui_state = None
         self._refresh_ui()
         self._redraw()
@@ -2950,8 +2957,10 @@ class VariableStrokeTool(SelectTool):
                     join_of(data), bevel_angle_of(data),
                     _number_or_none(data.get(AFTER_SCALE_KEY)),
                     _number_or_none(data.get(AFTER_HEIGHT_SCALE_KEY)),
-                    miter_limit_of(data), fold_round_of(data), shear_of(data))
-                    for _, data, _ in entries)
+                    miter_limit_of(data), fold_round_of(data), shear_of(data),
+                    node in selected and (_outline_handles_shifted(data) or
+                                          _cap_handles_shifted(getattr(node, 'parent', None), node)))
+                    for node, data, _ in entries)
             else:
                 details = (tuple((corner_on_of(data),
                                   tuple(sorted((corner_spec_of(data) or {}).items())),
@@ -3080,8 +3089,9 @@ class VariableStrokeTool(SelectTool):
     @objc.python_method
     def _show_node_tab(self, tab, editable, details):
         (scales, height_scales, offsets, rotations, rotation_overridden, joins, bevel_angles,
-         scales_after, height_scales_after, limits, fold_rounds, shears) = \
-            [list(column) for column in zip(*details)] or ([],) * 12
+         scales_after, height_scales_after, limits, fold_rounds, shears, handle_shifts) = \
+            [list(column) for column in zip(*details)] or ([],) * 13
+        tab.handleReset.enable(editable and any(handle_shifts))
         tab.join.enable(editable)
         # The angle field: bevels only; empty for the automatic cut (or mixed values).
         bevels = bool(joins) and all(join == 'bevel' for join in joins)
@@ -3126,7 +3136,6 @@ class VariableStrokeTool(SelectTool):
         tab.add.enable(editable)
         tab.add.setTitle(_loc('Cancel', '中止') if self._virtual_adding else _loc('Add', '追加'))
         tab.delete.enable(selected)
-        tab.reset.enable(selected and not _virtual_at_home(spec))
         for control in (tab.mode, tab.side, tab.link, tab.direction):
             control.enable(selected)
         tab.message.set(self._virtual_error or
@@ -3702,6 +3711,29 @@ class VariableStrokeTool(SelectTool):
         layer.beginChanges()
         try:
             reset_width_overrides([_Only(layer, paths)])
+        finally:
+            layer.endChanges()
+        _invalidate(layer, paths)
+        self._last_ui_state = None
+        self._refresh_ui()
+        self._redraw()
+
+    def resetOutlineHandlesFromInspector_(self, sender):
+        """Drop Shift-drags of the selected nodes' outline corners, curves, and caps."""
+        layer = self._layer()
+        paths = self._edit_paths(layer)
+        selected = set(layer.selection) if layer is not None else set()
+        targets = [(path, node) for path in paths for node in path.nodes
+                   if node.type != OFFCURVE and node in selected and
+                   (_outline_handles_shifted(node.userData) or
+                    _cap_handles_shifted(path, node))]
+        if not targets:
+            return
+        layer.beginChanges()
+        try:
+            for path, node in targets:
+                _clear_outline_handles(node)
+                _clear_cap_handles(path, node)
         finally:
             layer.endChanges()
         _invalidate(layer, paths)
