@@ -8,7 +8,7 @@ import time
 import traceback
 import uuid
 import objc
-from AppKit import (NSBezierPath, NSColor, NSEvent, NSImage, NSMenu, NSMenuItem, NSObject,
+from AppKit import (NSApp, NSBezierPath, NSColor, NSEvent, NSImage, NSMenu, NSMenuItem, NSObject,
                     NSNotificationCenter,
                     NSThread, NSPasteboard, NSPasteboardTypePDF, NSData,
                     NSEventModifierFlagOption, NSEventModifierFlagShift,
@@ -22,7 +22,7 @@ from GlyphsApp import (Glyphs, GSCallbackHandler, GSCustomParameter, GSComponent
                        CONTEXTMENUCALLBACK, WINDOW_MENU)
 from GlyphsApp.plugins import SelectTool
 from vanilla import (Window, FloatingWindow, Group, SegmentedButton, TextBox, EditText, PopUpButton,
-                     ImageButton, Button, List, HorizontalLine)
+                     ImageButton, Button, CheckBox, List, HorizontalLine)
 from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_END_ANGLE_KEY,
                            CAP_START_CURVE_KEY, CAP_END_CURVE_KEY,
                            CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY,
@@ -68,7 +68,7 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            master_incompatibilities, describe_incompatibility)
 from glyphs_bridge import (VIRTUAL_KEY, virtual_nodes, virtual_widgets, virtual_point,
                            segments_for_path, _virtual_section_angle)
-from glyphs_bridge import (PROFILE_KEY as PATH_PROFILE_KEY, profiles, profile_id,
+from glyphs_bridge import (PROFILE_KEY as PATH_PROFILE_KEY, PROFILE_DATA_KEY, profiles, profile_id,
                            profile_node_factors, forget_profiles)
 from profile_editor import VariableStrokeProfileEditor, fill_popup, sorted_profiles
 from clipboard_export import svg_document, pdf_document
@@ -1429,6 +1429,412 @@ def _restore(snapshot):
                 store[key] = value
 
 
+# Settings a reset may clear, one checkbox each. Path keys, then node keys.
+# Virtual nodes are not deleted: an empty list drops the layer's kept copy too.
+_RESET_GROUPS = (
+    ('pathWidth', 'Stroke width', '線の幅・高さ',
+     (STROKE_WIDTH_KEY, STROKE_HEIGHT_KEY), ()),
+    ('nodeWidth', 'Node percent', 'ノードの％', (),
+     (SCALE_KEY, HEIGHT_SCALE_KEY, WIDTH_KEY, AFTER_SCALE_KEY, AFTER_HEIGHT_SCALE_KEY)),
+    ('position', 'Position', '位置', (), (OFFSET_KEY,)),
+    ('angle', 'Nib angle', 'ペン先の角度', (), (ROTATION_KEY,)),
+    ('outline', 'Outline points', '輪郭ポイント', (),
+     (CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY) + CORNER_HANDLE_KEYS +
+     tuple(CAP_HANDLE_KEYS.values())),
+    ('caps', 'Cap shape', '線端の形',
+     (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_END_ANGLE_KEY,
+      CAP_START_CURVE_KEY, CAP_END_CURVE_KEY, CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY) +
+     tuple(CAP_TANGENT_KEYS.values()), ()),
+    ('join', 'Join and fold', '結合と内側の丸み', (),
+     (JOIN_KEY, BEVEL_ANGLE_KEY, MITER_LIMIT_KEY, FOLD_ROUND_KEY)),
+    ('shear', 'Shear', 'シアー', (), (SHEAR_KEY,)),
+    ('corners', 'Corners', '角丸', (),
+     (CORNER_ON_KEY, CORNER_KEY, CORNER_INNER_KEY, CORNER_TENSION_KEY,
+      CORNER_INNER_TENSION_KEY, CORNER_RATIO_KEY, CORNER_INNER_RATIO_KEY)),
+    ('virtual', 'Virtual nodes', '仮想ノード', (VIRTUAL_KEY,), ()),
+    ('profile', 'Width profile', '線幅プロファイル', (PATH_PROFILE_KEY, PROFILE_DATA_KEY), ()),
+    ('holes', 'Crossing holes', '交差の穴', (CROSSING_HOLES_KEY,), ()),
+)
+_RESET_PATH_KEYS = tuple(dict.fromkeys(
+    key for _, _, _, path_keys, _ in _RESET_GROUPS for key in path_keys))
+_RESET_NODE_KEYS = tuple(dict.fromkeys(
+    key for _, _, _, _, node_keys in _RESET_GROUPS for key in node_keys))
+
+
+def _stored(store, key):
+    try:
+        return store.get(key) is not None
+    except Exception:
+        return True
+
+
+def _send_remove(owner, selector, key):
+    """Glyphs removes an attribute with removeAttributeForKey:, and node data
+    with removeUserDataForKey:. `del` on an attribute proxy only calls
+    setAttribute:nil, which leaves the entry in place."""
+    if owner is None:
+        return False
+    try:
+        if not owner.respondsToSelector_(selector):
+            return False
+    except Exception:
+        return False
+    try:
+        getattr(owner, selector.replace(':', '_'))(key)
+    except Exception:
+        return False
+    return True
+
+
+def _drop(store, keys):
+    """Remove keys from a Glyphs attribute or userData proxy.
+
+    On an attribute proxy, `del` calls setAttribute:nil and the entry stays.
+    Assigning None calls removeAttributeForKey:. On userData, `del` is the
+    call that removes. A plain dict, as in the tests, only understands `del`.
+    """
+    owner = getattr(store, '_owner', None)
+    for key in keys:
+        if not _stored(store, key):
+            continue
+        if owner is not None:
+            for selector in ('removeAttributeForKey:', 'removeUserDataForKey:'):
+                _send_remove(owner, selector, key)
+                if not _stored(store, key):
+                    break
+            else:
+                try:
+                    store[key] = None
+                except Exception:
+                    pass
+            if not _stored(store, key):
+                continue
+        try:
+            del store[key]
+        except Exception:
+            pass
+
+
+def _clear_stroke_groups(paths, groups):
+    """Clear the chosen setting groups on `paths`. Other settings stay."""
+    groups = set(groups)
+    path_keys, node_keys = [], []
+    for key, _, _, on_path, on_node in _RESET_GROUPS:
+        if key not in groups or key == 'virtual':
+            continue
+        path_keys.extend(on_path)
+        node_keys.extend(on_node)
+    for path in paths:
+        _drop(path.attributes, path_keys)
+        if 'virtual' in groups:
+            path.attributes[VIRTUAL_KEY] = []
+            try:
+                virtual_nodes(path, items=path_nodes(path))
+            except Exception:
+                pass
+        for node in path.nodes:
+            _drop(node.userData, node_keys)
+
+
+def _keeps_stroke_settings(path):
+    """True when a path still stores a stroke, even if its on/off flag is off."""
+    try:
+        attributes = path.attributes
+    except Exception:
+        return False
+    if any(key in attributes for key in _RESET_PATH_KEYS):
+        return True
+    for node in getattr(path, 'nodes', ()) or ():
+        data = getattr(node, 'userData', None)
+        if data is not None and any(key in data for key in _RESET_NODE_KEYS):
+            return True
+    return False
+
+
+def _reset_paths(layer):
+    """Strokes on this layer, including a path drawn filled that still keeps one."""
+    if layer is None:
+        return []
+    try:
+        paths = layer.paths
+    except Exception:
+        paths = []
+    return [path for path in paths
+            if not generated(path) and (enabled(path) or plain_fill(path) or
+                                        _keeps_stroke_settings(path))]
+
+
+def _same_glyph(one, other):
+    if one is other:
+        return True
+    try:
+        return one.id == other.id
+    except Exception:
+        return False
+
+
+def _active_layer():
+    """The layer open in the edit view, or None."""
+    try:
+        return Glyphs.font.currentTab.graphicView().activeLayer()
+    except Exception:
+        return None
+
+
+def _current_master_id():
+    try:
+        return Glyphs.font.selectedFontMaster.id
+    except Exception:
+        return None
+
+
+def _menu_glyphs(layers=None):
+    """Glyphs a menu command applies to: the ones handed in, else the selection,
+    else the glyph open in the edit view."""
+    glyphs = []
+    for layer in layers or []:
+        glyph = getattr(layer, 'parent', None)
+        if glyph is not None and glyph not in glyphs:
+            glyphs.append(glyph)
+    if glyphs:
+        return glyphs
+    font = Glyphs.font
+    if not font:
+        return []
+    try:
+        selected = [item for item in font.selection if getattr(item, 'layers', None) is not None]
+    except Exception:
+        selected = []
+    if selected:
+        return selected
+    try:
+        glyphs = [layer.parent for layer in font.selectedLayers
+                  if getattr(layer, 'parent', None) is not None]
+    except Exception:
+        glyphs = []
+    if glyphs:
+        return glyphs
+    active = _active_layer()
+    parent = getattr(active, 'parent', None)
+    return [parent] if parent is not None else []
+
+
+def _layer_for_master(glyph, master_id):
+    """The master's own layer. A brace or bracket layer is not it."""
+    if glyph is None or master_id is None:
+        return None
+    try:
+        layer = glyph.layers[master_id]
+        if layer is not None:
+            return layer
+    except Exception:
+        pass
+    try:
+        for layer in glyph.layers:
+            if getattr(layer, 'layerId', None) == master_id:
+                return layer
+    except Exception:
+        return None
+    return None
+
+
+def _font_selection_glyphs():
+    """Glyphs selected in the font view. The edit view's selection is nodes
+    and anchors, which have no layers, so it contributes nothing."""
+    font = Glyphs.font
+    if not font:
+        return []
+    try:
+        items = font.selection
+    except Exception:
+        items = None
+    if not items:
+        try:
+            items = font.parent.windowController().glyphsController().selectedObjects()
+        except Exception:
+            return []
+    found = []
+    for item in items or []:
+        try:
+            layers = item.layers
+        except Exception:
+            layers = None
+        if layers is None:
+            continue
+        if all(not _same_glyph(item, other) for other in found):
+            found.append(item)
+    return found
+
+
+def _font_tab_selected(font):
+    """True on the font-view tab, False on an edit tab, None when unknown.
+    The font view is the first tab."""
+    try:
+        index = font.parent.windowController().tabBarControl().selectionIndex()
+    except Exception:
+        return None
+    try:
+        return int(index) == 0
+    except Exception:
+        return None
+
+
+def _master_layers(glyphs, master_id):
+    """The current master's layer of each glyph. A brace layer open in the
+    edit view is not the current master, so it is left alone."""
+    return [layer for layer in (_layer_for_master(glyph, master_id) for glyph in glyphs)
+            if layer is not None]
+
+
+def _range_ends(value):
+    """(start, length) of an NSRange, or None."""
+    try:
+        return int(value.location), int(value.length)
+    except Exception:
+        pass
+    try:
+        start, length = value
+        return int(start), int(length)
+    except Exception:
+        return None
+
+
+def _layers_in_text_selection(tab):
+    """The glyphs highlighted in the edit view, in order.
+
+    selectedLayerRange is that highlight. The caret alone has no length, and
+    tab.layers is the whole line, so neither of those is the selection.
+    """
+    try:
+        span = _range_ends(tab.graphicView().selectedLayerRange())
+    except Exception:
+        span = None
+    if span is None:
+        try:
+            span = (int(tab.layersCursor), int(tab.textRange))
+        except Exception:
+            return []
+    start, length = span
+    if length < 1 or start < 0:
+        return []
+    try:
+        layers = list(tab.layers)
+    except Exception:
+        return []
+    if start >= len(layers):
+        return []
+    return [layer for layer in layers[start:start + length] if layer is not None]
+
+
+def _edit_selected_layers(font):
+    """Edit view: the text-tool highlight, or the one glyph open for editing."""
+    try:
+        tab = font.currentTab
+    except Exception:
+        tab = None
+    if tab is not None:
+        ranged = _layers_in_text_selection(tab)
+        if len(ranged) > 1:
+            return ranged
+        try:
+            layers = [layer for layer in tab.selectedLayers if layer is not None]
+            if layers:
+                return layers
+        except Exception:
+            pass
+        if ranged:
+            return ranged
+    try:
+        return [layer for layer in font.selectedLayers if layer is not None]
+    except Exception:
+        return []
+
+
+def _choose_reset_layers(glyphs, text_layers, active, master_of, font_view):
+    """Layers a reset edits.
+
+    Font view: the current master of every glyph selected in the list.
+    Edit view: the glyphs highlighted in the text, or the one glyph open for
+    editing. A font-list selection left over from earlier is not used there.
+    """
+    if font_view:
+        chosen = []
+        for glyph in glyphs:
+            layer = master_of(glyph)
+            if layer is None:
+                continue
+            if any(_same_glyph(glyph, getattr(other, 'parent', None)) for other in chosen):
+                continue
+            chosen.append(layer)
+        if chosen:
+            return chosen
+    chosen = []
+    for layer in text_layers:
+        if layer is None:
+            continue
+        glyph = getattr(layer, 'parent', None)
+        if glyph is None:
+            continue
+        if any(_same_glyph(glyph, getattr(other, 'parent', None)) for other in chosen):
+            continue
+        chosen.append(layer)
+    if chosen:
+        return chosen
+    if active is not None:
+        return [active]
+    return []
+
+
+def _reset_layers():
+    """The layers the menu should edit, read when the command runs."""
+    font = Glyphs.font
+    if font is None:
+        return []
+    font_view = _font_tab_selected(font)
+    if font_view is None:
+        try:
+            font_view = font.currentTab is None
+        except Exception:
+            font_view = False
+    return _choose_reset_layers(
+        _font_selection_glyphs() if font_view else [],
+        [] if font_view else _edit_selected_layers(font),
+        None if font_view else _active_layer(),
+        lambda glyph: _layer_for_master(glyph, _current_master_id()),
+        bool(font_view))
+
+
+def _with_changes(layer, action):
+    """Record `action` on a layer that may not be open in the edit view.
+    Without this, Glyphs drops userData edits when it next updates that layer."""
+    began = False
+    try:
+        layer.beginChanges()
+        began = True
+    except Exception:
+        began = False
+    try:
+        action()
+    finally:
+        if began:
+            try:
+                layer.endChanges()
+            except Exception:
+                pass
+
+
+def _reset_snapshot(paths):
+    """Settings a reset can clear, so a preview can be put back."""
+    saved = []
+    for path in paths:
+        saved.append((path.attributes,
+                      {key: path.attributes.get(key, _MISSING) for key in _RESET_PATH_KEYS}))
+        for node in path.nodes:
+            saved.append((node.userData,
+                          {key: node.userData.get(key, _MISSING) for key in _RESET_NODE_KEYS}))
+    return saved
+
+
 GSInspectorView = objc.lookUpClass('GSInspectorView')
 class InspectorGroup(Group):
     nsViewClass = GSInspectorView
@@ -1556,10 +1962,11 @@ class VariableStrokeLayerProcessor(NSObject):
 
 
 class VariableStrokeContextMenu(NSObject):
-    def init(self):
+    def initWithTool_(self, tool):
         self = objc.super(VariableStrokeContextMenu, self).init()
         if self is None:
             return None
+        self._tool = tool
         self._menu_marker = VariableStrokeMenuMarker.new()
         return self
 
@@ -1585,20 +1992,7 @@ class VariableStrokeContextMenu(NSObject):
         # Each callback receives the same menu, so only the first one adds items.
         if self._already_has_menu(menu):
             return
-        glyphs = []
-        for layer in layers or []:
-            glyph = getattr(layer, 'parent', None)
-            if glyph is not None and glyph not in glyphs:
-                glyphs.append(glyph)
-        if not glyphs:
-            font = Glyphs.font
-            glyphs = list(font.selection) if font else []
-            if not glyphs and font:
-                glyphs = [layer.parent for layer in font.selectedLayers]
-            if not glyphs and font and font.currentTab:
-                active_layer = font.currentTab.graphicView().activeLayer()
-                if active_layer is not None:
-                    glyphs = [active_layer.parent]
+        glyphs = _menu_glyphs(layers)
         submenu = NSMenu.alloc().initWithTitle_(_loc('Variable Stroke', '可変ストローク'))
         submenu.setAutoenablesItems_(False)
         for title, action in ((_loc('Turn ON', 'オン'), 'turnOn_'),
@@ -1613,6 +2007,12 @@ class VariableStrokeContextMenu(NSObject):
             elif action == 'turnOff_':
                 item.setState_(1 if glyphs and all(not glyph_enabled(g) for g in glyphs) else 0)
             submenu.addItem_(item)
+        reset = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            _loc('Reset Stroke Settings…', 'ストローク設定を戻す…'), 'resetSettings:', '')
+        reset.setTarget_(self)
+        reset.setRepresentedObject_(glyphs)
+        reset.setEnabled_(bool(glyphs))
+        submenu.addItem_(reset)
         parent = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(_loc('Variable Stroke', '可変ストローク'), None, '')
         parent.setRepresentedObject_(self._menu_marker)
         parent.setSubmenu_(submenu)
@@ -1624,6 +2024,11 @@ class VariableStrokeContextMenu(NSObject):
 
     def turnOff_(self, sender):
         self._set_glyphs(sender.representedObject(), False)
+
+    def resetSettings_(self, sender):
+        # The menu item is built for the glyph under the pointer. The command
+        # itself reads the font-view selection, which may be many glyphs.
+        self._tool.openReset_(None)
 
     def convert_(self, sender):
         for glyph in sender.representedObject():
@@ -1868,6 +2273,239 @@ class VariableStrokeSettings(object):
                         _invalidate(layer)
 
 
+class VariableStrokeReset(object):
+    """A dialog that clears chosen stroke settings on the selected glyphs.
+
+    Only the current master of each glyph changes. Checking a box updates them
+    at once. Cancel, or closing the dialog, puts every box back. Reset keeps
+    the cleared settings as one undo step.
+    """
+
+    def __init__(self, tool):
+        self.tool = tool
+        self.layers = []
+        self.targets = []
+        self.snapshot = None
+        self._committed = False
+        self._chosen = ()
+        self._loading = False
+        self._closing = False
+        self.w = None
+        self._boxes = {}
+        self._build()
+
+    def _build(self):
+        """A fresh dialog. Closing one throws its window away, so the next
+        opening builds another."""
+        self.w = Window((380, 460), _loc('Reset Stroke Settings', 'ストローク設定を戻す'),
+                        minSize=(380, 460), maxSize=(380, 460), miniaturizable=False)
+        self.w.note = TextBox((12, 8, -12, 68), '', sizeStyle='small')
+        self._boxes = {}
+        for index, (key, english, japanese, _, _) in enumerate(_RESET_GROUPS):
+            box = CheckBox((16, 80 + index * 22, -16, 20), _loc(english, japanese),
+                           callback=self.toggled, sizeStyle='small')
+            setattr(self.w, 'box_' + key, box)
+            self._boxes[key] = box
+        self.w.cancel = Button((12, -36, 110, 22), _loc('Cancel', 'キャンセル'),
+                               callback=self.cancel, sizeStyle='small')
+        self.w.confirm = Button((-122, -36, 110, 22), _loc('Reset', '戻す'),
+                                callback=self.confirm, sizeStyle='small')
+        self.w.cancel.getNSButton().setKeyEquivalent_(chr(27))
+        confirm = self.w.confirm.getNSButton()
+        confirm.setKeyEquivalent_('\r')
+        window = self.w.getNSWindow()
+        if window is not None:
+            window.setDefaultButtonCell_(confirm.cell())
+        self.w.bind('close', self._closed)
+
+    def _ensure_window(self):
+        try:
+            alive = self.w is not None and self.w.getNSWindow() is not None
+        except Exception:
+            alive = False
+        if not alive:
+            self._build()
+
+    def open(self, layers):
+        """Show the dialog for these layers and wait until Reset or Cancel."""
+        if not layers:
+            return
+        self._committed = False
+        self._chosen = ()
+        self._ensure_window()
+        if self.snapshot is not None:
+            self._revert()
+            self.snapshot = None
+        self.layers = list(layers)
+        self.targets = [(layer, _reset_paths(layer)) for layer in self.layers]
+        self.snapshot = _reset_snapshot(
+            [path for _, paths in self.targets for path in paths])
+        self._loading = True
+        try:
+            for box in self._boxes.values():
+                box.set(0)
+        finally:
+            self._loading = False
+        stroked = sum(1 for _, paths in self.targets if paths)
+        self.w.note.set(_loc(
+            '%d selected glyphs, on the current master only. %d of them have '
+            'strokes. Checked items are cleared from every one of those strokes, '
+            'and the glyphs update as you check them. Cancel, or closing this '
+            'dialog, puts them back. Other masters stay as they are.',
+            '選択中の %d 個、現在のマスターだけです。ストロークがあるのは %d 個です。'
+            'チェックした項目を、そのストローク全部から外し、形はすぐ変わります。'
+            'キャンセルか、このダイアログを閉じると元に戻ります。他のマスターは変わりません。')
+            % (len(self.layers), stroked))
+        title = _loc('Reset Stroke Settings', 'ストローク設定を戻す')
+        if len(self.layers) == 1:
+            try:
+                name = self.layers[0].parent.name
+            except Exception:
+                name = ''
+            if name:
+                title = '%s — %s' % (title, name)
+        else:
+            title = '%s — %s' % (title, _loc('%d glyphs', '%d個') % len(self.layers))
+        self.w.setTitle(title)
+        self.w.center()
+        self.w.open()
+        self.w.makeKey()
+        window = self.w.getNSWindow()
+        if window is None:
+            return
+        try:
+            NSApp.runModalForWindow_(window)
+        finally:
+            # Write after the modal session. A change made while it is running
+            # does not stay, and a panel field can put the old value back as
+            # the dialog closes.
+            chosen = self._chosen if self._committed else ()
+            targets = [(layer, paths) for layer, paths in self.targets if paths]
+            if self.snapshot is not None:
+                snapshot = self.snapshot
+                self.snapshot = None
+                self._quietly(lambda: _restore(snapshot))
+            if chosen and targets:
+                self._commit(targets, chosen)
+            tool = self.tool
+            if tool is not None:
+                tool._updating_ui = False
+            self._refresh()
+
+    def chosen(self):
+        return {key for key, box in self._boxes.items() if box.get()}
+
+    def toggled(self, sender):
+        if not self._loading:
+            self._preview()
+
+    def _owners(self):
+        glyphs = []
+        for layer in self.layers:
+            glyph = getattr(layer, 'parent', None)
+            if glyph is not None and all(not _same_glyph(glyph, other) for other in glyphs):
+                glyphs.append(glyph)
+        return glyphs
+
+    def _quietly(self, action):
+        with undo_disabled(*self._owners()):
+            action()
+
+    def _touch(self):
+        for layer, paths in self.targets:
+            _invalidate(layer, paths or None)
+        self._refresh()
+
+    def _preview(self):
+        if self.snapshot is None or not self.targets:
+            return
+        chosen = self.chosen()
+
+        def apply():
+            _restore(self.snapshot)
+            for _, paths in self.targets:
+                if paths:
+                    _clear_stroke_groups(paths, chosen)
+
+        self._quietly(apply)
+        self._touch()
+
+    def _revert(self):
+        if self.snapshot is None or not self.targets:
+            return
+        snapshot = self.snapshot
+        self._quietly(lambda: _restore(snapshot))
+        self._touch()
+
+    def confirm(self, sender):
+        if self._closing or self.snapshot is None:
+            return
+        self._chosen = tuple(self.chosen())
+        self._committed = True
+        # A field ending its edit as this dialog closes would write the old
+        # number back. Hold the panel until the reset has been written.
+        tool = self.tool
+        if tool is not None:
+            tool._updating_ui = True
+            tool._live = None
+        self._finish()
+
+    def cancel(self, sender):
+        if self._closing:
+            return
+        self._committed = False
+        self._finish()
+
+    def _commit(self, targets, chosen):
+        """Write the reset the same way the panel writes a field.
+
+        beginChanges on the layer, then the deletion. Wrapping that in the
+        font's update lock, or in the glyph's own undo group as well, is what
+        made Glyphs throw the edit away."""
+        for layer, paths in targets:
+            if not paths:
+                continue
+            _with_changes(layer, lambda paths=paths: _clear_stroke_groups(paths, chosen))
+            _invalidate(layer, paths)
+
+    def _closed(self, sender):
+        """The dialog's close box: the same as Cancel, and it ends the dialog.
+
+        Putting the values back happens after the modal session, in open().
+        Doing it here is inside that session, and Glyphs drops it."""
+        if self._closing or self._committed:
+            return
+        self._stop_modal()
+
+    def _stop_modal(self):
+        try:
+            NSApp.stopModal()
+        except Exception:
+            pass
+
+    def _finish(self):
+        self._closing = True
+        try:
+            self._stop_modal()
+            self.w.close()
+        finally:
+            self._closing = False
+
+    def _refresh(self):
+        tool = self.tool
+        if tool is not None:
+            tool._last_ui_state = None
+            try:
+                tool._refresh_ui()
+                tool._redraw()
+            except Exception:
+                pass
+        try:
+            Glyphs.redraw()
+        except Exception:
+            pass
+
+
 class VariableStrokeTool(SelectTool):
     @objc.python_method
     def settings(self):
@@ -1884,10 +2522,11 @@ class VariableStrokeTool(SelectTool):
         self._is_active = False
         self._normalizing = False
         self._live = None  # snapshot while a field is being typed into
-        self._menu_callback = VariableStrokeContextMenu.new()
+        self._menu_callback = VariableStrokeContextMenu.alloc().initWithTool_(self)
         self._layer_processor = VariableStrokeLayerProcessor.new()
         self._settings = None
         self._profile_editor = None
+        self._reset_window = None
         self._profile_ids = []  # popup index -> profile id (None: no profile)
         self._refresh_pending = False
         self._check_pending = False
@@ -2295,6 +2934,18 @@ class VariableStrokeTool(SelectTool):
             item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
                 title, 'showSettings:', '')
             item.setTarget_(self._inspector_provider)
+            menu.append(item)
+        reset_title = _loc('Reset Stroke Settings…', 'ストローク設定を戻す…')
+        existing_reset = [item for item in menu.submenu().itemArray()
+                          if item.title() == reset_title]
+        if existing_reset:
+            existing_reset[0].setTarget_(self)
+            for duplicate in existing_reset[1:]:
+                duplicate.menu().removeItem_(duplicate)
+        else:
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                reset_title, 'resetSettings:', '')
+            item.setTarget_(self)
             menu.append(item)
         for font in Glyphs.fonts:
             self._cleanup_font(font)
@@ -3701,6 +4352,16 @@ class VariableStrokeTool(SelectTool):
 
     def ratioLinkFromInspector_(self, sender):
         self._toggle_corner_link('ratio')
+
+    def resetSettings_(self, sender):
+        """Window menu: the glyphs selected now, on the current master."""
+        self.openReset_(None)
+
+    @objc.python_method
+    def openReset_(self, glyphs):
+        if self._reset_window is None:
+            self._reset_window = VariableStrokeReset(self)
+        self._reset_window.open(_reset_layers())
 
     def resetWidthFromInspector_(self, sender):
         """Drop the path's own width/height so it follows the master default again."""

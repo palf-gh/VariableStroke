@@ -659,5 +659,182 @@ class ElementStringTests(unittest.TestCase):
         self.assertTrue(curve.startswith('552 317 CURVE SMOOTH '))
 
 
+class StrokeResetTests(unittest.TestCase):
+    def setUp(self):
+        module = ast.parse(PLUGIN.read_text())
+        wanted = ('_RESET_GROUPS', '_RESET_PATH_KEYS', '_RESET_NODE_KEYS',
+                  '_stored', '_send_remove', '_drop', '_clear_stroke_groups',
+                  '_keeps_stroke_settings', '_reset_paths', '_reset_snapshot',
+                  '_restore')
+        body = [node for node in module.body
+                if (isinstance(node, ast.FunctionDef) and node.name in wanted) or
+                (isinstance(node, ast.Assign) and
+                 any(getattr(target, 'id', None) in wanted for target in node.targets))]
+        names = (
+            'STROKE_WIDTH_KEY', 'STROKE_HEIGHT_KEY', 'SCALE_KEY', 'HEIGHT_SCALE_KEY',
+            'WIDTH_KEY', 'AFTER_SCALE_KEY', 'AFTER_HEIGHT_SCALE_KEY', 'OFFSET_KEY',
+            'ROTATION_KEY', 'CORNER_OFFSET_LEFT_KEY', 'CORNER_OFFSET_RIGHT_KEY',
+            'CAP_START_KEY', 'CAP_END_KEY', 'CAP_START_ANGLE_KEY', 'CAP_END_ANGLE_KEY',
+            'CAP_START_CURVE_KEY', 'CAP_END_CURVE_KEY', 'CAP_START_CURVE_ON_KEY',
+            'CAP_END_CURVE_ON_KEY', 'JOIN_KEY', 'BEVEL_ANGLE_KEY', 'MITER_LIMIT_KEY',
+            'FOLD_ROUND_KEY', 'SHEAR_KEY', 'CORNER_ON_KEY', 'CORNER_KEY', 'CORNER_INNER_KEY',
+            'CORNER_TENSION_KEY', 'CORNER_INNER_TENSION_KEY', 'CORNER_RATIO_KEY',
+            'CORNER_INNER_RATIO_KEY', 'VIRTUAL_KEY', 'PATH_PROFILE_KEY', 'PROFILE_DATA_KEY',
+            'CROSSING_HOLES_KEY')
+        self.calls = []
+        self.namespace = {name: name for name in names}
+        self.namespace.update({
+            'CORNER_HANDLE_KEYS': ('handle-in', 'handle-out'),
+            'CAP_HANDLE_KEYS': {'left': 'cap-handle'},
+            'CAP_TANGENT_KEYS': {(False, 'left'): 'tangent'},
+            '_MISSING': object(),
+            'enabled': lambda path: path.attributes.get('on'),
+            'plain_fill': lambda path: path.attributes.get('filled'),
+            'generated': lambda path: path.attributes.get('generated'),
+            'path_nodes': lambda path: path.nodes,
+            'virtual_nodes': lambda path, items=None: self.calls.append(path)})
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(PLUGIN), 'exec'),
+             self.namespace)
+
+    def _path(self, **extra):
+        node = types.SimpleNamespace(userData={
+            'SCALE_KEY': 80, 'OFFSET_KEY': 12, 'handle-out': (1, 2),
+            'cap-handle': (3, 4), 'SHEAR_KEY': -6, 'kept': 1})
+        attributes = {'on': True, 'STROKE_WIDTH_KEY': 14, 'CAP_START_KEY': 'vertical',
+                      'tangent': 90, 'VIRTUAL_KEY': [{'id': 'a'}], 'PATH_PROFILE_KEY': 'p'}
+        attributes.update(extra)
+        return types.SimpleNamespace(attributes=attributes, nodes=[node], closed=False)
+
+    def test_an_attribute_proxy_is_removed_by_its_owner(self):
+        """Glyphs' attribute proxy ignores del, so the owner must be asked."""
+        class Proxy(object):
+            def __init__(self):
+                self.data = {'STROKE_WIDTH_KEY': 14, 'kept': 1}
+                self._owner = self
+                self.removed = []
+
+            def get(self, key, default=None):
+                return self.data.get(key, default)
+
+            def respondsToSelector_(self, selector):
+                return selector == 'removeAttributeForKey:'
+
+            def removeAttributeForKey_(self, key):
+                self.removed.append(key)
+                self.data.pop(key, None)
+
+            def __delitem__(self, key):
+                raise TypeError('del leaves the attribute in place')
+
+        store = Proxy()
+        self.namespace['_drop'](store, ['STROKE_WIDTH_KEY', 'missing'])
+        self.assertEqual(store.removed, ['STROKE_WIDTH_KEY'])
+        self.assertEqual(store.data, {'kept': 1})
+
+    def test_one_group_leaves_the_others(self):
+        clear = self.namespace['_clear_stroke_groups']
+        path = self._path()
+        clear([path], {'caps'})
+        self.assertNotIn('CAP_START_KEY', path.attributes)
+        self.assertNotIn('tangent', path.attributes)
+        self.assertEqual(path.attributes['STROKE_WIDTH_KEY'], 14)
+        self.assertEqual(path.attributes['VIRTUAL_KEY'], [{'id': 'a'}])
+        self.assertEqual(path.nodes[0].userData['SCALE_KEY'], 80)
+        self.assertIn('cap-handle', path.nodes[0].userData)
+        clear([self._path()], {'outline'})
+        # the first path still has its width; a fresh path loses only the handles
+        fresh = self._path()
+        clear([fresh], {'nodeWidth', 'outline'})
+        self.assertEqual(fresh.attributes['STROKE_WIDTH_KEY'], 14)
+        self.assertEqual(fresh.attributes['CAP_START_KEY'], 'vertical')
+        self.assertNotIn('SCALE_KEY', fresh.nodes[0].userData)
+        self.assertEqual(fresh.nodes[0].userData['OFFSET_KEY'], 12)
+        path_width = self._path()
+        clear([path_width], {'pathWidth'})
+        self.assertNotIn('STROKE_WIDTH_KEY', path_width.attributes)
+        self.assertEqual(path_width.nodes[0].userData['SCALE_KEY'], 80)
+
+    def test_virtual_nodes_are_emptied_and_the_copy_is_refreshed(self):
+        path = self._path()
+        self.namespace['_clear_stroke_groups']([path], {'virtual'})
+        self.assertEqual(path.attributes['VIRTUAL_KEY'], [])
+        self.assertEqual(path.attributes['STROKE_WIDTH_KEY'], 14)
+        self.assertEqual(self.calls, [path])
+
+    def test_preview_can_be_put_back(self):
+        path = self._path()
+        snapshot = self.namespace['_reset_snapshot']([path])
+        self.namespace['_clear_stroke_groups']([path], {'caps', 'shear', 'profile'})
+        self.assertNotIn('CAP_START_KEY', path.attributes)
+        self.assertNotIn('SHEAR_KEY', path.nodes[0].userData)
+        self.namespace['_restore'](snapshot)
+        self.assertEqual(path.attributes['CAP_START_KEY'], 'vertical')
+        self.assertEqual(path.attributes['PATH_PROFILE_KEY'], 'p')
+        self.assertEqual(path.nodes[0].userData['SHEAR_KEY'], -6)
+
+    def test_only_strokes_on_this_layer_are_reset(self):
+        stroke, filled = self._path(), self._path(on=False, filled=True)
+        outline = self._path(generated=True)
+        bare = types.SimpleNamespace(attributes={'on': False},
+                                    nodes=[types.SimpleNamespace(userData={})])
+        kept = self._path(on=False)
+        layer = types.SimpleNamespace(paths=[stroke, filled, bare, outline])
+        self.assertEqual(self.namespace['_reset_paths'](layer), [stroke, filled])
+        self.assertEqual(self.namespace['_reset_paths'](
+            types.SimpleNamespace(paths=[bare, kept])), [kept])
+        self.assertEqual(self.namespace['_reset_paths'](None), [])
+
+    def test_the_menu_opens_a_live_reset_for_this_master(self):
+        source = PLUGIN.read_text()
+        self.assertNotIn('group.resetItems', source)
+        self.assertNotIn('resetSettingsFromInspector_', source)
+        self.assertIn("'Reset Stroke Settings…', 'ストローク設定を戻す…'", source)
+        self.assertIn("reset_title, 'resetSettings:', ''", source)
+        self.assertIn('class VariableStrokeReset', source)
+        self.assertIn('NSApp.runModalForWindow_', source)
+        self.assertIn('self.w = Window((380, 460)', source)
+        self.assertIn('def _ensure_window(self):', source)
+        self.assertIn('stay as they are.', source)
+        self.assertIn('このダイアログを閉じると元に戻ります。', source)
+        self.assertIn('現在のマスターだけです。', source)
+        self.assertIn("('caps', 'Cap shape', '線端の形'", source)
+        self.assertIn("('virtual', 'Virtual nodes', '仮想ノード'", source)
+        self.assertIn("('outline', 'Outline points', '輪郭ポイント'", source)
+        self.assertIn("('pathWidth', 'Stroke width', '線の幅・高さ'", source)
+        self.assertIn("('nodeWidth', 'Node percent', 'ノードの％'", source)
+
+    def test_a_batch_uses_each_glyphs_current_master(self):
+        module = ast.parse(PLUGIN.read_text())
+        names = ('_same_glyph', '_layer_for_master', '_master_layers',
+                 '_choose_reset_layers')
+        body = [node for node in module.body if isinstance(node, ast.FunctionDef)
+                and node.name in names]
+        namespace = {}
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(PLUGIN), 'exec'),
+             namespace)
+        layers = namespace['_master_layers']
+        choose = namespace['_choose_reset_layers']
+
+        class Glyph(object):
+            def __init__(self, name):
+                self.name = name
+                self.id = name
+                self.layers = {'thin': name + '-thin', 'bold': name + '-bold'}
+
+        one, two, three = Glyph('a'), Glyph('b'), Glyph('c')
+        self.assertEqual(layers([one, two], 'thin'), ['a-thin', 'b-thin'])
+        self.assertEqual(layers([one], 'bold'), ['a-bold'])
+        one.layers = {}
+        self.assertEqual(layers([one, two], 'thin'), ['b-thin'])
+        # The font list, not the one glyph the caret is in.
+        self.assertEqual(choose([one, two, three], ['caret'], 'caret',
+                                lambda glyph: glyph.name + '-master', True),
+                         ['a-master', 'b-master', 'c-master'])
+        shown = [types.SimpleNamespace(parent=glyph) for glyph in (two, three)]
+        # The edit view's text highlight, not a selection left in the font list.
+        self.assertEqual(choose([one], shown, 'caret', lambda glyph: 'nope', False), shown)
+        self.assertEqual(choose([], [], 'open-layer', lambda glyph: None, False), ['open-layer'])
+
+
 if __name__ == '__main__':
     unittest.main()
