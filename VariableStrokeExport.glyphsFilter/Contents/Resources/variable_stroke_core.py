@@ -3641,6 +3641,159 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
     return [_round_contour(contour, vertices, report)]
 
 
+def _scale_handles(points, start, end):
+    """The same cubic with each handle scaled along the tangent it already has."""
+    p0, p1, p2, p3 = points
+    return (p0, add(p0, mul(sub(p1, p0), start)), add(p3, mul(sub(p2, p3), end)), p3)
+
+
+def _ribbon_hit(points, origin, tangent, normal_vector):
+    """Signed distance, along `normal_vector`, where the cubic crosses the
+    normal through `origin`. The nearest crossing wins."""
+    best = None
+    previous = None
+    steps = 96
+    for i in range(steps + 1):
+        point = cubic(*points, i / steps)
+        relative = sub(point, origin)
+        signed = relative[0] * normal_vector[0] + relative[1] * normal_vector[1]
+        along = relative[0] * tangent[0] + relative[1] * tangent[1]
+        if previous is not None and previous[1] * along <= 0:
+            denom = abs(previous[1]) + abs(along)
+            distance = signed if denom < 1e-12 else (
+                previous[0] * (abs(along) / denom) + signed * (abs(previous[1]) / denom))
+            if best is None or abs(distance) < abs(best):
+                best = distance
+        previous = (signed, along)
+    return best
+
+
+def _inflected(points):
+    """True when the centreline's curvature changes sign, so one tangent-locked
+    cubic cannot follow the offset through the bend."""
+    sign = 0
+    p0, p1, p2, p3 = points
+    for i in range(1, 16):
+        t = i / 16.0
+        first = cubic_derivative(p0, p1, p2, p3, t)
+        second = add(mul(add(sub(p2, mul(p1, 2.0)), p0), 6.0 * (1.0 - t)),
+                     mul(add(sub(p3, mul(p2, 2.0)), p1), 6.0 * t))
+        cross = first[0] * second[1] - first[1] * second[0]
+        if abs(cross) < 1e-4:
+            continue
+        this = 1 if cross > 0.0 else -1
+        if sign and this != sign:
+            return True
+        sign = this
+    return False
+
+
+def _ribbon_loss(left, right, segment):
+    """How far the two edges sit from the nib, and how far their middle sits
+    from the centreline. A missed edge is unusable."""
+    _, points, start, end = segment[:4]
+    total = 0.0
+    worst = 0.0
+    drift = 0.0
+    for i in range(1, 16):
+        t = i / 16.0
+        centre = cubic(*points, t)
+        tangent = unit(cubic_derivative(*points, t))
+        nib = tuple(a * (1 - t) + b * t for a, b in zip(_nib(start), _nib(end)))
+        ideal = length(sub(*nib_edges(centre, tangent, nib)))
+        left_hit = _ribbon_hit(left, centre, tangent, normal(tangent))
+        right_hit = _ribbon_hit(right, centre, tangent, normal(tangent))
+        if left_hit is None or right_hit is None or left_hit * right_hit >= 0:
+            return None
+        thickness = abs(left_hit - right_hit)
+        centre_shift = (left_hit + right_hit) / 2.0
+        total += (thickness - ideal) ** 2 + 4.0 * centre_shift ** 2
+        worst = max(worst, abs(thickness - ideal) / max(ideal, EPS))
+        drift = max(drift, abs(centre_shift))
+    return total, worst, drift
+
+
+def _piece_between(contours, start, end):
+    """The cubic in `contours` that runs between two outline points, either way."""
+    for contour in contours:
+        for index, (kind, points) in enumerate(contour):
+            if kind != 'cubic' or len(points) != 4:
+                continue
+            forward = length(sub(points[0], start)) < 0.6 and length(sub(points[-1], end)) < 0.6
+            backward = length(sub(points[0], end)) < 0.6 and length(sub(points[-1], start)) < 0.6
+            if forward or backward:
+                return contour, index
+    return None, None
+
+
+def settle_ribbon(contours, segments, edges, closed=False, skip=()):
+    """Bring an inflected stroke back onto its nib without moving its nodes.
+
+    One cubic per side, with its handles held on the tangent, cannot follow
+    the offset through an inflection: the ribbon thickens and its centre
+    drifts. Scaling those handles along the tangents they already have
+    restores the nib. Endpoints stay put, so a smooth node stays smooth.
+    `skip` lists nodes whose outline was placed by hand.
+    """
+    skip = set(skip)
+    count = len(segments)
+    if not contours or not count or edges is None:
+        return contours
+    for index, segment in enumerate(segments):
+        if segment[0] != 'cubic':
+            continue
+        if len(segment) > 4 and segment[4] is not None:
+            continue  # a width profile shapes this thickness on purpose
+        if not _inflected(segment[1]):
+            continue
+        start_index = index
+        end_index = (index + 1) % count if closed else index + 1
+        if start_index in skip or end_index in skip:
+            continue
+        start, end = edges.get(start_index), edges.get(end_index)
+        if start is None or end is None:
+            continue
+        left_at, left_index = _piece_between(contours, start[0], end[0])
+        right_at, right_index = _piece_between(contours, start[1], end[1])
+        if left_at is None or right_at is None or (
+                left_at is right_at and left_index == right_index):
+            continue
+        left, right = left_at[left_index][1], right_at[right_index][1]
+        current = _ribbon_loss(left, right, segment)
+        # A few percent is the fit. The s spine is well past this.
+        if current is None or (current[1] < 0.05 and current[2] < 0.4):
+            continue
+        scales = [1.0, 1.0, 1.0, 1.0]
+        step = 0.25
+        for _ in range(10):
+            for which in range(4):
+                best = _ribbon_loss(
+                    _scale_handles(left, scales[0], scales[1]),
+                    _scale_handles(right, scales[2], scales[3]), segment)
+                best_scale = scales[which]
+                if best is None:
+                    continue
+                for delta in (step, -step, step * 0.5, -step * 0.5):
+                    trial = scales[:]
+                    trial[which] = min(2.8, max(0.15, scales[which] + delta))
+                    score = _ribbon_loss(
+                        _scale_handles(left, trial[0], trial[1]),
+                        _scale_handles(right, trial[2], trial[3]), segment)
+                    if score is not None and score[0] < best[0] - 1e-9:
+                        best = score
+                        best_scale = trial[which]
+                scales[which] = best_scale
+            step *= 0.55
+        revised = _ribbon_loss(
+            _scale_handles(left, scales[0], scales[1]),
+            _scale_handles(right, scales[2], scales[3]), segment)
+        if revised is None or revised[0] > current[0] * 0.25:
+            continue
+        left_at[left_index] = ('cubic', _scale_handles(left, scales[0], scales[1]))
+        right_at[right_index] = ('cubic', _scale_handles(right, scales[2], scales[3]))
+    return contours
+
+
 def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
                    tolerance=FIT_TOLERANCE, italic_angle=0.0, start_angle=0.0, end_angle=0.0,
                    corner_radii=None, report=None, edges=None, breaks=(), smooth_virtuals=(),

@@ -11,7 +11,7 @@ from GlyphsApp import GSPath, GSNode, LINE, CURVE, OFFCURVE
 from variable_stroke_core import (outline_curves, joined_outline, contour_crossings,
                                   crossing_loops, ellipse_nib_edges, sub, add, mul,
                                   _area, _flat_piece, _reverse, _piece_tangent,
-                                  move_outline_vertices, shear_outline_vertices,
+                                  move_outline_vertices, shear_outline_vertices, settle_ribbon,
                                   aim_cap_handles, offset_cap_handles, cap_side_handle, length,
                                   cubic_derivative,
                                   outline_direction_at_vertex, DEFAULT_CAP_CURVE)
@@ -3252,6 +3252,25 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                 aligned = _aligned_curves(contours, other[0])
                 if aligned is not None:
                     contours = aligned
+        if not independent:
+            # Nodes whose outline corners or cap controls were placed by hand
+            # keep that placement. An inflected cubic with none of them is
+            # brought back onto the nib (see settle_ribbon).
+            placed = set()
+            for index, (offsets, handles) in enumerate(zip(source_offsets, source_handles)):
+                if any(abs(value) > 1e-6 for pair in offsets for value in pair) or \
+                        any(abs(value) > 1e-6 for handle in handles for value in handle[:2]):
+                    placed.add(index)
+            if not closed and cap_handles:
+                for at_end, pair in cap_handles.items():
+                    if any(abs(value) > 1e-6 for delta in pair for value in delta):
+                        placed.add(len(on_curve) - 1 if at_end else 0)
+            # A sheared node has already been slid along its tangent. Settling
+            # a segment that meets it would pull that slide back towards the nib.
+            sheared = {index for index, shear in enumerate(source_shears) if shear}
+            skip = {expanded for expanded, original in enumerate(node_map)
+                    if original in placed or original in sheared}
+            contours = settle_ribbon(contours, segments, edges, closed, skip)
         crossings = contour_crossings(contours, holes_only=False) if look else ()
         layout = tuple(((first[0], first[1]), (second[0], second[1]))
                        for _, first, second, _ in crossings)

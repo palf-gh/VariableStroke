@@ -1065,6 +1065,75 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             outline([('line', ((0, 0), (10, 0)), 0, 10)])
 
+    def test_straight_stroke_is_left_on_its_nib(self):
+        from variable_stroke_core import settle_ribbon
+        segments = [('cubic', ((0, 0), (30, 0), (70, 0), (100, 0)), 40, 40)]
+        edges = {}
+        contours = outline_curves(segments)
+        before = [piece for piece in contours[0]]
+        settle_ribbon(contours, segments, edges, False)
+        self.assertEqual(contours[0], before)
+
+    def test_inflected_spine_is_brought_back_onto_the_nib(self):
+        """Thin s: the spine's one cubic thickens and drifts; handle lengths
+        along the existing tangents put it back. A hand-placed corner is kept."""
+        from variable_stroke_core import (settle_ribbon, shear_outline_vertices,
+                                          cubic_derivative, _ribbon_loss, _ribbon_hit,
+                                          normal as core_normal)
+        width, height = 14.0, 13.0
+
+        def nib(scale=100.0, offset=0.0):
+            return (width * scale / 100.0, height * scale / 100.0, offset / 100.0, 0.0)
+
+        nodes = [((39, 35), nib()), ((152, -4), nib()),
+                 ((267, 113), nib(102.9, 3.4)), ((60, 380), nib(101.8, -1.8)),
+                 ((156, 481), nib()), ((254, 449), nib())]
+        controls = [((79, 9), (120, -4)), ((223, -4), (267, 58)),
+                    ((267, 231), (60, 253)), ((60, 435), (98, 481)),
+                    ((184, 481), (221, 470))]
+        segments = [('cubic', (nodes[i][0], c0, c1, nodes[i + 1][0]),
+                     nodes[i][1], nodes[i + 1][1])
+                    for i, (c0, c1) in enumerate(controls)]
+        edges = {}
+        contours = outline_curves(segments, cap_start='vertical', cap_end='vertical',
+                                  edges=edges)
+
+        def tangent(points, t):
+            direction = cubic_derivative(*points, t)
+            return direction if direction != (0.0, 0.0) else (0.0, 1.0)
+
+        frames = [(points[0], tangent(points, 0.0)) for _, points, _, _ in segments]
+        frames.append((segments[-1][1][-1], tangent(segments[-1][1], 1.0)))
+        contours = shear_outline_vertices(
+            contours, edges, {1: (-10.0,) + frames[1], 4: (-6.0,) + frames[4]})
+        before = _ribbon_loss(
+            next(piece[1] for piece in contours[0]
+                 if piece[0] == 'cubic' and abs(piece[1][0][1] - edges[2][0][1]) < 0.6
+                 and abs(piece[1][-1][1] - edges[3][0][1]) < 0.6),
+            next(piece[1] for piece in contours[0]
+                 if piece[0] == 'cubic' and abs(piece[1][0][1] - edges[3][1][1]) < 0.6
+                 and abs(piece[1][-1][1] - edges[2][1][1]) < 0.6),
+            segments[2])
+        self.assertGreater(before[1], 0.05)
+        held = [[piece for piece in contour] for contour in contours]
+        settle_ribbon(contours, segments, edges, False, skip={2, 3})
+        self.assertEqual(contours, held)
+        settle_ribbon(contours, segments, edges, False)
+        left = next(piece[1] for piece in contours[0]
+                    if piece[0] == 'cubic' and length(sub(piece[1][0], edges[2][0])) < 0.6)
+        right = next(piece[1] for piece in contours[0]
+                     if piece[0] == 'cubic' and length(sub(piece[1][0], edges[3][1])) < 0.6)
+        after = _ribbon_loss(left, right, segments[2])
+        self.assertLess(after[1], 0.02)
+        self.assertLess(after[2], 0.3)
+        centre = cubic(*segments[2][1], 0.5)
+        tangent = unit(cubic_derivative(*segments[2][1], 0.5))
+        axis = core_normal(tangent)
+        left_hit = _ribbon_hit(left, centre, tangent, axis)
+        right_hit = _ribbon_hit(right, centre, tangent, axis)
+        self.assertLess(abs(left_hit + right_hit) / 2.0, 0.1)
+        self.assertAlmostEqual(abs(left_hit - right_hit), 13.65, delta=0.3)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1443,6 +1443,38 @@ class BridgeTests(unittest.TestCase):
                 piece[1][-1][0] - end[0], piece[1][-1][1] - end[1]))
             self.assertLess(core._curve_distance(other[1], points), 15 * 0.5**2)
 
+    def test_inflected_spine_comes_back_to_the_nib(self):
+        """Thin s: the spine, and only the spine, is redrawn onto the nib.
+        A corner placed by hand is left where it was put."""
+        import variable_stroke_core as core
+        points = [(39, 35, 'line'), (79, 9, 'offcurve'), (120, -4, 'offcurve'),
+                  (152, -4, 'curve'), (223, -4, 'offcurve'), (267, 58, 'offcurve'),
+                  (267, 113, 'curve'), (267, 231, 'offcurve'), (60, 253, 'offcurve'),
+                  (60, 380, 'curve'), (60, 435, 'offcurve'), (98, 481, 'offcurve'),
+                  (156, 481, 'curve'), (184, 481, 'offcurve'), (221, 470, 'offcurve'),
+                  (254, 449, 'curve')]
+        path = Path([Node(x, y, kind) for x, y, kind in points])
+        for node in path.nodes:
+            node.userData.clear()
+        path.attributes[bridge.STROKE_WIDTH_KEY] = 14
+        path.attributes[bridge.STROKE_HEIGHT_KEY] = 13
+        path.attributes[bridge.CAP_START_KEY] = 'vertical'
+        path.attributes[bridge.CAP_END_KEY] = 'vertical'
+        on_curve = [node for node in path.nodes if node.type != 'offcurve']
+        on_curve[1].userData[bridge.SHEAR_KEY] = -10
+        on_curve[2].userData[bridge.SCALE_KEY] = 102.9
+        on_curve[2].userData[bridge.OFFSET_KEY] = 3.4
+        on_curve[3].userData[bridge.SCALE_KEY] = 101.8
+        on_curve[3].userData[bridge.OFFSET_KEY] = -1.8
+        on_curve[4].userData[bridge.SHEAR_KEY] = -6
+        Layer([path])
+        middle = self._thicknesses(path, (2, 2))[7]
+        self.assertAlmostEqual(middle, 13.65, delta=0.4)
+        # A hand-placed corner, however small, keeps the drawn stroke.
+        on_curve[2].userData[bridge.CORNER_OFFSET_LEFT_KEY] = (0.01, 0.0)
+        bridge._CACHE.clear()
+        self.assertGreater(self._thicknesses(path, (2, 2))[7], 14.4)
+
     def test_shear_does_not_swell_the_stroke_past_its_node(self):
         # g's link (Wide ExtraLight Low-Contrast): sheared at its left side,
         # the stroke beyond the node swelled thicker than either end.
