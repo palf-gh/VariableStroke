@@ -3732,24 +3732,29 @@ def _scale_handles(points, start, end):
     return (p0, add(p0, mul(sub(p1, p0), start)), add(p3, mul(sub(p2, p3), end)), p3)
 
 
-def _ribbon_hit(points, origin, tangent, normal_vector):
+def _ribbon_hit(points, origin, tangent, normal_vector, samples=None):
     """Signed distance, along `normal_vector`, where the cubic crosses the
     normal through `origin`. The nearest crossing wins."""
     best = None
     previous = None
-    steps = 96
-    for i in range(steps + 1):
-        point = cubic(*points, i / steps)
-        relative = sub(point, origin)
-        signed = relative[0] * normal_vector[0] + relative[1] * normal_vector[1]
-        along = relative[0] * tangent[0] + relative[1] * tangent[1]
-        if previous is not None and previous[1] * along <= 0:
-            denom = abs(previous[1]) + abs(along)
+    if samples is None:
+        samples = [cubic(*points, i / 96) for i in range(97)]
+    ox, oy = origin
+    nx, ny = normal_vector
+    tx, ty = tangent
+    for x, y in samples:
+        dx, dy = x - ox, y - oy
+        along = dx * tx + dy * ty
+        if previous is not None and previous[2] * along <= 0:
+            px, py, prior_along = previous
+            signed = dx * nx + dy * ny
+            prior_signed = px * nx + py * ny
+            denom = abs(prior_along) + abs(along)
             distance = signed if denom < 1e-12 else (
-                previous[0] * (abs(along) / denom) + signed * (abs(previous[1]) / denom))
+                prior_signed * (abs(along) / denom) + signed * (abs(prior_along) / denom))
             if best is None or abs(distance) < abs(best):
                 best = distance
-        previous = (signed, along)
+        previous = (dx, dy, along)
     return best
 
 
@@ -3773,21 +3778,34 @@ def _inflected(points):
     return False
 
 
-def _ribbon_loss(left, right, segment):
-    """How far the two edges sit from the nib, and how far their middle sits
-    from the centreline. A missed edge is unusable."""
+def _ribbon_targets(segment):
     _, points, start, end = segment[:4]
-    total = 0.0
-    worst = 0.0
-    drift = 0.0
+    targets = []
     for i in range(1, 16):
         t = i / 16.0
         centre = cubic(*points, t)
         tangent = unit(cubic_derivative(*points, t))
         nib = tuple(a * (1 - t) + b * t for a, b in zip(_nib(start), _nib(end)))
         ideal = length(sub(*nib_edges(centre, tangent, nib)))
-        left_hit = _ribbon_hit(left, centre, tangent, normal(tangent))
-        right_hit = _ribbon_hit(right, centre, tangent, normal(tangent))
+        targets.append((centre, tangent, normal(tangent), ideal))
+    return targets
+
+
+def _ribbon_loss(left, right, segment, targets=None):
+    """How far the two edges sit from the nib, and how far their middle sits
+    from the centreline. A missed edge is unusable."""
+    total = 0.0
+    worst = 0.0
+    drift = 0.0
+    if targets is None:
+        targets = _ribbon_targets(segment)
+    # All 15 normals intersect the same two candidate curves. Sample each
+    # curve once per candidate rather than once per normal.
+    left_samples = [cubic(*left, i / 96) for i in range(97)]
+    right_samples = [cubic(*right, i / 96) for i in range(97)]
+    for centre, tangent, axis, ideal in targets:
+        left_hit = _ribbon_hit(left, centre, tangent, axis, left_samples)
+        right_hit = _ribbon_hit(right, centre, tangent, axis, right_samples)
         if left_hit is None or right_hit is None or left_hit * right_hit >= 0:
             return None
         thickness = abs(left_hit - right_hit)
@@ -3844,17 +3862,16 @@ def settle_ribbon(contours, segments, edges, closed=False, skip=()):
                 left_at is right_at and left_index == right_index):
             continue
         left, right = left_at[left_index][1], right_at[right_index][1]
-        current = _ribbon_loss(left, right, segment)
+        targets = _ribbon_targets(segment)
+        current = _ribbon_loss(left, right, segment, targets)
         # A few percent is the fit. The s spine is well past this.
         if current is None or (current[1] < 0.05 and current[2] < 0.4):
             continue
         scales = [1.0, 1.0, 1.0, 1.0]
+        best = current
         step = 0.25
         for _ in range(10):
             for which in range(4):
-                best = _ribbon_loss(
-                    _scale_handles(left, scales[0], scales[1]),
-                    _scale_handles(right, scales[2], scales[3]), segment)
                 best_scale = scales[which]
                 if best is None:
                     continue
@@ -3863,15 +3880,13 @@ def settle_ribbon(contours, segments, edges, closed=False, skip=()):
                     trial[which] = min(2.8, max(0.15, scales[which] + delta))
                     score = _ribbon_loss(
                         _scale_handles(left, trial[0], trial[1]),
-                        _scale_handles(right, trial[2], trial[3]), segment)
+                        _scale_handles(right, trial[2], trial[3]), segment, targets)
                     if score is not None and score[0] < best[0] - 1e-9:
                         best = score
                         best_scale = trial[which]
                 scales[which] = best_scale
             step *= 0.55
-        revised = _ribbon_loss(
-            _scale_handles(left, scales[0], scales[1]),
-            _scale_handles(right, scales[2], scales[3]), segment)
+        revised = best
         if revised is None or revised[0] > current[0] * 0.25:
             continue
         left_at[left_index] = ('cubic', _scale_handles(left, scales[0], scales[1]))

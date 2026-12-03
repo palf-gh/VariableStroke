@@ -1937,6 +1937,61 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(layer.paths), 1)
         self.assertTrue(layer.paths[0].attributes.get(bridge.OUTLINE_KEY))
 
+    def test_preview_unions_fill_and_stroke_without_filling_counter(self):
+        from outline_union import _pathops
+        from variable_stroke_core import _winding
+        try:
+            _pathops()
+        except ImportError:
+            self.skipTest('Skia PathOps binary is unavailable on this platform')
+        def fill(points):
+            path = Path([Node(x, y) for x, y in points], closed=True)
+            path.attributes = {bridge.PLAIN_FILL_KEY: True, 'fill': True}
+            return path
+        # The outer fill and stroke have opposite winding. The inner contour is
+        # its counter, which must stay open away from the crossing stroke.
+        outer = fill([(0, 0), (120, 0), (120, 120), (0, 120)])
+        counter = fill([(30, 30), (30, 90), (90, 90), (90, 30)])
+        stroke = Path([Node(-20, 60), Node(60, 60)], closed=False)
+        for node in stroke.nodes:
+            node.userData.clear()
+        stroke.attributes[bridge.STROKE_WIDTH_KEY] = 20
+        stroke.attributes[bridge.STROKE_HEIGHT_KEY] = 20
+        layer = Layer([outer, counter, stroke])
+        self.assertEqual(bridge.expand_layer(layer, glyph_on=True, merge_fills=True), 1)
+        def ink(point):
+            polygons = [[bridge.xy(node) for node in path.nodes] for path in layer.paths]
+            return _winding(polygons, point) != 0
+        self.assertTrue(ink((10, 60)))  # overlapping fill and stroke
+        self.assertTrue(ink((-10, 60)))  # stroke outside the fill
+        self.assertTrue(ink((50, 60)))  # stroke across the counter
+        self.assertFalse(ink((50, 80)))  # rest of the counter
+        self.assertFalse(ink((140, 60)))
+
+    def test_preview_keeps_individual_stroke_contours_when_fills_are_present(self):
+        from outline_union import _pathops
+        try:
+            _pathops()
+        except ImportError:
+            self.skipTest('Skia PathOps binary is unavailable on this platform')
+        fill = Path([Node(0, 0), Node(100, 0), Node(100, 100), Node(0, 100)], closed=True)
+        fill.attributes = {bridge.PLAIN_FILL_KEY: True, 'fill': True}
+        first = Path([Node(-20, 50), Node(120, 50)], closed=False)
+        second = Path([Node(50, -20), Node(50, 120)], closed=False)
+        for path in (first, second):
+            for node in path.nodes:
+                node.userData.clear()
+            path.attributes[bridge.STROKE_WIDTH_KEY] = 20
+            path.attributes[bridge.STROKE_HEIGHT_KEY] = 20
+        layer = Layer([fill, first, second])
+        plan = bridge._expansion_plan(layer, glyph_on=True)
+        contours = [outline for _, outlines in plan for outline in outlines]
+        from outline_union import union_preview_fills
+        self.assertTrue(union_preview_fills(layer, plan))
+        for contour in contours:
+            self.assertIn(contour, layer.paths)
+        self.assertEqual(len(contours), 2)
+
     def test_self_crossing_stroke_keeps_clockwise_outline(self):
         from variable_stroke_core import _winding
         points = [(112, -120), (112, 730), (306, 730), (290, 643),

@@ -1101,6 +1101,17 @@ class GeometryTests(unittest.TestCase):
         settle_ribbon(contours, segments, edges, False)
         self.assertEqual(contours[0], before)
 
+    def test_ribbon_loss_samples_each_candidate_curve_once(self):
+        from unittest.mock import patch
+        import variable_stroke_core as core
+        segment = ('cubic', ((0, 0), (30, 40), (70, -40), (100, 0)), 20, 20)
+        left = ((0, 10), (30, 50), (70, -30), (100, 10))
+        right = ((0, -10), (30, 30), (70, -50), (100, -10))
+        targets = core._ribbon_targets(segment)
+        with patch.object(core, 'cubic', wraps=core.cubic) as sample:
+            self.assertIsNotNone(core._ribbon_loss(left, right, segment, targets))
+        self.assertEqual(sample.call_count, 194)
+
     def test_inflected_spine_is_brought_back_onto_the_nib(self):
         """Thin s: the spine's one cubic thickens and drifts; handle lengths
         along the existing tangents put it back. A hand-placed corner is kept."""

@@ -3571,7 +3571,8 @@ def _apply_plan(layer, plan):
     return len(plan)
 
 
-def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=False):
+def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=False,
+                 merge_fills=False):
     """Replace every centerline in `layer` by its Bézier outline.
 
     Glyphs calls this on the throwaway copy it prepares for preview, inactive
@@ -3592,7 +3593,13 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
     `upright`: turn the outlines as fonts expect (conversion, export); the
     preview keeps them as built (see generated_paths).
     """
-    return _apply_plan(layer, _expansion_plan(layer, glyph_on, defaults, blends, upright))
+    plan = _expansion_plan(layer, glyph_on, defaults, blends, upright)
+    if merge_fills and not upright and plan and any(
+            plain_fill(path) and path.closed for path in layer.paths):
+        from outline_union import union_preview_fills
+        if union_preview_fills(layer, plan):
+            return len(plan)
+    return _apply_plan(layer, plan)
 
 
 class _RecordedNode(object):

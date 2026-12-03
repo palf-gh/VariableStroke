@@ -1896,7 +1896,7 @@ class VariableStrokeLayerProcessor(NSObject):
             outline = source.copy()
             with undo_disabled(getattr(source, 'parent', None),
                                getattr(outline, 'parent', None)):
-                expanded = expand_layer(outline, state, defaults)
+                expanded = expand_layer(outline, state, defaults, merge_fills=True)
             if expanded:
                 request.setObject_forKey_(outline, 'outlineLayer')
         except Exception:
@@ -1937,7 +1937,7 @@ class VariableStrokeLayerProcessor(NSObject):
                     'instance' if instance else 'interpolated brace/bracket'
                     if layer.userData.get(LAYER_STATE_KEY) is not None else 'master',
                     'main' if NSThread.isMainThread() else 'background')
-            expand_layer(layer, state, defaults, blends=instance)
+            expand_layer(layer, state, defaults, blends=instance, merge_fills=True)
         except Exception:
             print(traceback.format_exc())
         finally:
