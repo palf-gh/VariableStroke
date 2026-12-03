@@ -102,11 +102,13 @@ class SelectorTests(unittest.TestCase):
                                  decorator_list=[], returns=None)
         namespace = {'profiles': lambda font: {}, 'sorted_profiles': lambda library: [],
                      'profile_id': lambda path: None, '_SELECTED_HOLE': [None],
-                     '_hole_values': lambda path: None}
+                     '_hole_values': lambda path: None,
+                     '_selected_component_node': lambda layer, selected: None}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
                      str(PLUGIN), 'exec'), namespace)
 
         class Inspector:
+            _component_selection = None
             _updating_ui = False
             _live = None
             _last_ui_state = None
@@ -118,7 +120,7 @@ class SelectorTests(unittest.TestCase):
             _fields = {}
             infoBoxWindow = types.SimpleNamespace(group=types.SimpleNamespace(
                 virtualTab='virtual', nodeTab='node', capsTab='caps', cornerTab='corner',
-                profileTab='profile'))
+                profileTab='profile', componentTab='component'))
 
             def __init__(self, tab):
                 self._tab = tab
@@ -135,12 +137,78 @@ class SelectorTests(unittest.TestCase):
             def _show_corner_tab(self, *args): self.called.append(('corner', len(args)))
             def _show_profile_tab(self, *args): self.called.append(('profile', len(args)))
 
+            def _show_component_tab(self, *args): self.called.append(('component', len(args)))
+
         for tab, argc in (('virtual', 3), ('node', 3), ('caps', 3), ('corner', 5),
-                          ('profile', 4)):
+                          ('profile', 4), ('component', 5)):
             with self.subTest(tab=tab):
                 inspector = Inspector(tab)
                 namespace['_refresh_ui'](inspector)
                 self.assertEqual(inspector.called, [(tab, argc)])
+
+    def test_stem_thickness_reuses_prepared_layer_until_an_edit(self):
+        from contextlib import nullcontext
+
+        module = ast.parse(PLUGIN.read_text())
+        processor = next(node for node in module.body if isinstance(node, ast.ClassDef)
+                         and node.name == 'VariableStrokeLayerProcessor')
+        methods = [node for node in processor.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ('_stem_thickness_outline', '_invalidate_stem_thickness_outline')]
+        for method in methods:
+            method.decorator_list = []
+        prepared = []
+        namespace = {
+            '_glyph_state': lambda layer: True, '_master_for': lambda layer: None,
+            'layer_is_lowercase': lambda layer: False, 'master_defaults': lambda *args: None,
+            'undo_disabled': lambda glyph: nullcontext(),
+            'expand_layer': lambda layer, *args, **kwargs: prepared.append(layer) or True,
+        }
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(PLUGIN), 'exec'), namespace)
+        glyph = types.SimpleNamespace(lastChange='same timestamp')
+        source = types.SimpleNamespace(
+            parent=glyph, paths=[], copy=lambda: types.SimpleNamespace(setParent_=lambda owner: None))
+        owner = types.SimpleNamespace()
+
+        def request_outline():
+            response = {}
+            request = types.SimpleNamespace(objectForKey_=lambda key: source,
+                                            setObject_forKey_=lambda value, key: response.update({key: value}))
+            namespace['_stem_thickness_outline'](owner, request)
+            return response['outlineLayer']
+
+        self.assertIs(request_outline(), request_outline())
+        self.assertEqual(len(prepared), 1)
+        namespace['_invalidate_stem_thickness_outline'](owner)
+        self.assertIsNot(request_outline(), prepared[0])
+        self.assertEqual(len(prepared), 2)
+
+    def test_component_inspector_preserves_settings_and_rejects_stale_edits(self):
+        module = ast.parse(PLUGIN.read_text())
+        plugin = next(node for node in module.body if isinstance(node, ast.ClassDef)
+                      and node.name == 'VariableStrokeTool')
+        method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef)
+                      and node.name == '_edit_inspector_component')
+        method.decorator_list = []
+        path = object()
+        layer = types.SimpleNamespace(selection=[object()])
+        target = (path, 2)
+        writes = []
+        namespace = {'math': math, '_selected_component_node': lambda layer, selected: target}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN), 'exec'), namespace)
+        inspector = types.SimpleNamespace(
+            _updating_ui=False, _tab='component', _component_selection=(layer, path, 2),
+            _component_rows={'left': (['', '_corner.A'], [(None, 'Default'), (1, 'Right')],
+                                      '_corner.A', 1, (100, 125), False)},
+            _layer=lambda: layer, _refresh_ui=lambda: None,
+            _menu_callback=types.SimpleNamespace(_set_stroke_component=lambda *args: writes.append(args)))
+        sender = types.SimpleNamespace(get=lambda: '-100%', set=lambda value: None)
+        namespace[method.name](inspector, 'left', 'x', sender)
+        self.assertEqual(writes, [(layer, path, 2, 'left', '_corner.A',
+                                   {'alignment': 1, 'scale': [-100, 125], 'fit': False})])
+
+        target = (path, 3)
+        namespace[method.name](inspector, 'left', 'x', sender)
+        self.assertEqual(len(writes), 1)
 
     def test_refresh_updates_reset_button_when_switching_to_intermediate(self):
         module = ast.parse(PLUGIN.read_text())
@@ -158,7 +226,8 @@ class SelectorTests(unittest.TestCase):
                      '_same': lambda values: True, 'enabled': lambda path: True,
                      'NSColor': types.SimpleNamespace(labelColor=lambda: None,
                                                       secondaryLabelColor=lambda: None),
-                     '_loc': lambda en, ja: en}
+                     '_loc': lambda en, ja: en,
+                     '_selected_component_node': lambda layer, selected: None}
         exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
                      str(PLUGIN), 'exec'), namespace)
 
@@ -179,6 +248,7 @@ class SelectorTests(unittest.TestCase):
         intermediate = types.SimpleNamespace(parent=glyph, selection=[],
                                              attributes={'coordinates': {'a01': 50}})
         class Inspector:
+            _component_selection = None
             _updating_ui = False
             _live = None
             _last_ui_state = None

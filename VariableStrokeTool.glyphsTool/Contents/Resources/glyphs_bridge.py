@@ -144,7 +144,8 @@ LEGACY_HAIRLINE_KEY = 'com.codex.VariableStroke.hairline'
 
 
 # Path attributes that define the stroke (copied onto interpolated layers).
-_STROKE_ATTRIBUTES = (PATH_KEY, PLAIN_FILL_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
+STROKE_COMPONENTS_KEY = 'com.codex.VariableStroke.components'
+_STROKE_ATTRIBUTES = (STROKE_COMPONENTS_KEY, PATH_KEY, PLAIN_FILL_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
                       CAP_END_ANGLE_KEY, CAP_START_CURVE_KEY, CAP_END_CURVE_KEY,
                       CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY, PROFILE_KEY,
                       CROSSING_HOLES_KEY) + tuple(CAP_TANGENT_KEYS.values())
@@ -3343,6 +3344,11 @@ def _outline_paths(path, defaults, items, upright=False):
     return copies
 
 
+def _ink_area(contours):
+    return sum(_area([point for piece in contour for _, point in _flat_piece(piece, 8)[:-1]])
+               for contour in contours if contour)
+
+
 def _ink_clockwise(contours):
     """Use Glyphs' clockwise outer contours and counter-clockwise counters.
 
@@ -3351,9 +3357,7 @@ def _ink_clockwise(contours):
     Keep the entire stroke oriented together so its counters retain their
     opposite direction and separate strokes have consistent winding.
     """
-    ink = sum(_area([point for piece in contour for _, point in _flat_piece(piece, 8)[:-1]])
-              for contour in contours if contour)
-    return [_reverse(contour) for contour in contours] if ink > 0 else list(contours)
+    return [_reverse(contour) for contour in contours] if _ink_area(contours) > 0 else list(contours)
 
 
 def _stable_unit(value):
@@ -3548,7 +3552,7 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
             items = path_nodes(path)  # read once for the check and the outline
         if not items or not _valid_structure(path, [item[1] for item in items]):
             continue
-        if blends:
+        if blends and not path.attributes.get(STROKE_COMPONENTS_KEY):
             with PROFILE.section('look up blended outline'):
                 contours = _blended_outline(path, items, defaults)
             if contours is not None:
@@ -3563,11 +3567,138 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
     return plan
 
 
-def _apply_plan(layer, plan):
+def stroke_component_targets(path, outlines, index, side, defaults=None):
+    """Resolve a centerline position to unique generated on-curve nodes."""
+    items = path_nodes(path)
+    on_curve = _on_curve(items, bool(path.closed))
+    if not 0 <= index < len(on_curve):
+        return None
+    if side == 'cap' and (path.closed or index not in (0, len(on_curve) - 1)):
+        return None
+    pair = next((points for node, points in edges_for_path(path, defaults, items)
+                 if node == on_curve[index][0]), None)
+    if pair is None:
+        return None
+    if not path.closed and index in (0, len(on_curve) - 1):
+        _, cached, _ = _outline(path, _resolve(defaults, path), items)
+        pair = cached[4].get('corners', {}).get('start' if index == 0 else 'end', pair)
+    if side != 'cap':
+        pair = (pair[0 if side == 'left' else 1],)
+    matches = []
+    for point in pair:
+        found = [(outline, node) for outline in outlines for node in outline.nodes
+                 if node.type != OFFCURVE and length(sub(xy(node), point)) < 1e-4]
+        if len(found) != 1:
+            return None
+        matches.append(found[0])
+    outline, first = matches[0]
+    if len(matches) == 1:
+        return outline, first, None
+    other, second = matches[1]
+    if other != outline or first == second:
+        return None
+    nodes = [node for node in outline.nodes if node.type != OFFCURVE]
+    if nodes[(nodes.index(first) + 1) % len(nodes)] == second:
+        return outline, first, second
+    if nodes[(nodes.index(second) + 1) % len(nodes)] == first:
+        return outline, second, first
+    return None
+
+
+def _component_attachments(path, outlines, defaults=None):
+    specs = path.attributes.get(STROKE_COMPONENTS_KEY)
+    if not specs:
+        return []
+    attachments = []
+    for spec in specs:
+        index, side, name = int(spec['node']), str(spec['side']), str(spec['name'])
+        if side not in ('left', 'right', 'cap'):
+            continue
+        target = stroke_component_targets(path, outlines, index, side, defaults)
+        if target is None:
+            print('Variable Stroke: cannot attach %s at node %d (%s)' % (name, index + 1, side))
+            continue
+        attachments.append((spec, *target))
+    return attachments
+
+
+def stroke_component_options(spec, side):
+    """Decode the snap and fit bits, including earlier combined values."""
+    options = spec.get('alignment')
+    if options is None:
+        options = 10 if side == 'cap' else 0
+    options = int(options)
+    return options & 7, flag(spec['fit']) if 'fit' in spec else bool(options & 8)
+
+
+def _apply_stroke_components(layer, attachments):
+    if not attachments:
+        return
+    for spec, outline, first, second in attachments:
+        if first not in outline.nodes or (second is not None and second not in outline.nodes):
+            continue
+        # Native caps follow the edge from node1 to node2. With the clockwise
+        # export outline the edge runs the other way and can fold the cap.
+        reverse_cap = second is not None and _ink_area([node_contour(outline)]) < 0
+        if reverse_cap:
+            outline.reverse()
+            first, second = second, first
+        try:
+            _decompose_stroke_component(layer, spec, outline, first, second)
+        finally:
+            if reverse_cap:
+                outline.reverse()
+
+
+def _decompose_stroke_component(layer, spec, outline, first, second):
+    from GlyphsApp import GSHint, CORNER, CAP
+    name = str(spec['name'])
+    if second is None:
+        hint = GSHint()
+        hint.type = CORNER
+        hint.originNode = first
+    else:
+        nodes = list(outline.nodes)
+        if nodes.index(first) > nodes.index(second):
+            # The constructor selects the non-wrapping interval.
+            outline.makeNodeFirst_(second)
+        hint = GSHint.doubleCornerOfType_firstNode_secondNode_layer_(
+            CAP, first, second, layer)
+        if hint is None:
+            return
+    hint.name = name
+    alignment, fit = stroke_component_options(spec, str(spec['side']))
+    hint.options = (hint.options & ~15) | alignment | (8 if fit else 0)
+    x, y = (float(value) / 100 for value in spec.get('scale', (100, 100)))
+    # Both corner slots use the same horizontal convention in the inspector.
+    hint.scale = (-x, y) if second is None else (x, y)
+    layer.hints.append(hint)
+    try:
+        if not outline.decomposeCorner_(hint):
+            print('Variable Stroke: could not apply %s' % name)
+    finally:
+        if hint in layer.hints:
+            layer.hints.remove(hint)
+
+
+def _apply_plan(layer, plan, defaults=None):
+    attachments = [attachment for path, outlines in plan
+                   for attachment in _component_attachments(path, outlines, defaults)]
+    # Keep native hints attached to untouched paths even if their shape index changes.
+    bindings = []
+    for hint in (getattr(layer, 'hints', ()) if plan else ()):
+        for field in ('originNode', 'targetNode', 'otherNode1', 'otherNode2'):
+            node = getattr(hint, field, None)
+            if node is not None and not any(node in source.nodes for source, _ in plan):
+                bindings.append((hint, field, node))
+
     for path, replacements in plan:
         layer.shapes.remove(path)
         for replacement in replacements:
             layer.shapes.append(replacement)
+    for hint, field, node in bindings:
+        setattr(hint, field, node)
+    _apply_stroke_components(layer, attachments)
     return len(plan)
 
 
@@ -3594,12 +3725,34 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
     preview keeps them as built (see generated_paths).
     """
     plan = _expansion_plan(layer, glyph_on, defaults, blends, upright)
-    if merge_fills and not upright and plan and any(
-            plain_fill(path) and path.closed for path in layer.paths):
-        from outline_union import union_preview_fills
-        if union_preview_fills(layer, plan):
-            return len(plan)
-    return _apply_plan(layer, plan)
+    # Glyphs attaches components in contour order. Use the same order as
+    # export for decomposition, then restore the preview winding.
+    flipped = []
+    try:
+        if not upright:
+            for path, outlines in plan:
+                if path.attributes.get(STROKE_COMPONENTS_KEY) and \
+                        _ink_area(node_contour(outline) for outline in outlines) > 0:
+                    for outline in outlines:
+                        outline.reverse()
+                        flipped.append(outline)
+        count = _apply_plan(layer, plan, defaults)
+    finally:
+        for outline in flipped:
+            outline.reverse()
+    if merge_fills and not upright and plan:
+        fills = [path for path in layer.paths if plain_fill(path) and path.closed]
+        if fills:
+            # Glyphs will ordinarily expand these later. The preview subtraction
+            # needs the actual decorated fill outlines now.
+            for hint in list(getattr(layer, 'hints', ())):
+                origin = getattr(hint, 'originNode', None)
+                owner = getattr(origin, 'parent', None)
+                if getattr(hint, 'isCorner', False) and owner in fills:
+                    owner.decomposeCorner_(hint)
+            from outline_union import union_preview_fills
+            union_preview_fills(layer, plan, applied=True)
+    return count
 
 
 class _RecordedNode(object):
@@ -4507,6 +4660,13 @@ def convert_glyph_cached(glyph, before_computing=None):
     layers = list(glyph.layers)
     for layer in layers:
         cleanup_legacy_layer(layer)
+    # Component glyph edits can change the outline without editing this glyph.
+    if any(path.attributes.get(STROKE_COMPONENTS_KEY)
+           for layer in layers for path in layer.paths) or any(
+               getattr(layer, 'hints', ()) for layer in layers):
+        if before_computing is not None:
+            before_computing(glyph)
+        return convert_glyph(glyph), False
     key = _glyph_signature(glyph)
     found, done, mine = _kept_conversion(key)
     if found is None and not mine:

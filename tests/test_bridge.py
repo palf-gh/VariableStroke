@@ -30,6 +30,17 @@ class Path:
         self.attributes = {'com.codex.VariableStroke.enabled': True} if nodes else {}
         self.locked = False
 
+    def reverse(self):
+        # Invert each segment, including the destination node's segment type.
+        types = [node.type for node in self.nodes]
+        for index, node in enumerate(self.nodes):
+            following = (index + 1) % len(self.nodes)
+            while types[following] == fake.OFFCURVE:
+                following = (following + 1) % len(self.nodes)
+            if node.type != fake.OFFCURVE:
+                node.type = types[following]
+        self.nodes.reverse()
+
 
 class Layer:
     def __init__(self, paths):
@@ -64,6 +75,76 @@ class BridgeTests(unittest.TestCase):
     def cap_controls(self, path):
         return {(item['at_end'], item['side']): item
                 for item in bridge.cap_tangent_controls(path)}
+
+    def test_component_targets_follow_stroke_edges_in_both_windings(self):
+        path = Path([Node(0, 0), Node(0, 200), Node(100, 200)])
+        Layer([path])
+        defaults = bridge.StrokeDefaults(20, 20)
+        for upright in (False, True):
+            outlines = bridge.generated_paths(path, defaults, upright=upright)
+            for index in range(3):
+                left = bridge.stroke_component_targets(path, outlines, index, 'left', defaults)
+                right = bridge.stroke_component_targets(path, outlines, index, 'right', defaults)
+                self.assertIsNotNone(left)
+                self.assertIsNotNone(right)
+                self.assertIsNot(left[1], right[1])
+                cap = bridge.stroke_component_targets(path, outlines, index, 'cap', defaults)
+                if index == 1:
+                    self.assertIsNone(cap)
+                else:
+                    self.assertEqual(set(cap[1:]), {left[1], right[1]})
+
+    def test_preview_attaches_cap_in_export_order_then_restores_winding(self):
+        from unittest.mock import patch
+
+        orders = []
+        for upright in (False, True):
+            source = Path([Node(0, 0), Node(100, 0)])
+            source.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+                {'node': 0, 'side': 'cap', 'name': '_cap.asymmetric'}]
+            layer = Layer([source])
+            defaults = bridge.StrokeDefaults(20, 20)
+            original, = bridge.generated_paths(source, defaults, upright=upright)
+            original_area = bridge._ink_area([bridge.node_contour(original)])
+            self.assertNotEqual(original_area, 0)
+
+            def record(_layer, attachments):
+                _, outline, first, second = attachments[0]
+                self.assertLess(bridge._ink_area([bridge.node_contour(outline)]), 0)
+                orders.append((bridge.xy(first), bridge.xy(second)))
+
+            with patch.object(bridge, '_apply_stroke_components', side_effect=record):
+                bridge.expand_layer(layer, glyph_on=True, defaults=defaults, upright=upright)
+            self.assertAlmostEqual(bridge._ink_area([bridge.node_contour(layer.paths[0])]),
+                                   original_area)
+        self.assertEqual(orders[0], orders[1])
+
+    def test_cap_decomposition_reverses_edge_and_restores_outline_winding(self):
+        from unittest.mock import patch
+
+        source = Path([Node(100, 0), Node(0, 0)])
+        outline, = bridge.generated_paths(source, bridge.StrokeDefaults(20, 20))
+        _, first, second = bridge.stroke_component_targets(source, [outline], 0, 'cap')
+        before = bridge._ink_area([bridge.node_contour(outline)])
+        self.assertLess(before, 0)
+        spec = {'side': 'cap', 'name': '_cap.asymmetric'}
+
+        def decompose(layer, details, path, start, end):
+            self.assertEqual((start, end), (second, first))
+            self.assertAlmostEqual(bridge._ink_area([bridge.node_contour(path)]), -before)
+
+        with patch.object(bridge, '_decompose_stroke_component', side_effect=decompose) as apply:
+            bridge._apply_stroke_components(Layer([outline]), [(spec, outline, first, second)])
+            apply.assert_called_once()
+        self.assertAlmostEqual(bridge._ink_area([bridge.node_contour(outline)]), before)
+
+    def test_stroke_component_fit_is_independent_of_alignment(self):
+        self.assertEqual(bridge.stroke_component_options({}, 'cap'), (2, True))
+        self.assertEqual(bridge.stroke_component_options({'alignment': 10}, 'cap'), (2, True))
+        self.assertEqual(bridge.stroke_component_options({'alignment': 10, 'fit': False}, 'cap'),
+                         (2, False))
+        self.assertEqual(bridge.stroke_component_options({'alignment': 1, 'fit': True}, 'left'),
+                         (1, True))
 
     def test_cap_tangent_turns_the_side_handle_and_keeps_its_length(self):
         path = self.falling_stroke()
@@ -1958,13 +2039,25 @@ class BridgeTests(unittest.TestCase):
         stroke.attributes[bridge.STROKE_WIDTH_KEY] = 20
         stroke.attributes[bridge.STROKE_HEIGHT_KEY] = 20
         layer = Layer([outer, counter, stroke])
-        self.assertEqual(bridge.expand_layer(layer, glyph_on=True, merge_fills=True), 1)
+        from unittest.mock import patch
+        stroke.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+            {'node': 0, 'side': 'left', 'name': '_corner.test'}]
+
+        def extend_stroke(_layer, attachments):
+            [(spec, outline, _, _)] = attachments
+            self.assertEqual(spec['name'], '_corner.test')
+            for node in outline.nodes:
+                if node.position.x > 0:
+                    node.position.x = 80
+
+        with patch.object(bridge, '_apply_stroke_components', side_effect=extend_stroke):
+            self.assertEqual(bridge.expand_layer(layer, glyph_on=True, merge_fills=True), 1)
         def ink(point):
             polygons = [[bridge.xy(node) for node in path.nodes] for path in layer.paths]
             return _winding(polygons, point) != 0
         self.assertTrue(ink((10, 60)))  # overlapping fill and stroke
         self.assertTrue(ink((-10, 60)))  # stroke outside the fill
-        self.assertTrue(ink((50, 60)))  # stroke across the counter
+        self.assertTrue(ink((75, 60)))  # component extends the stroke into the counter
         self.assertFalse(ink((50, 80)))  # rest of the counter
         self.assertFalse(ink((140, 60)))
 

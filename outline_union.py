@@ -109,7 +109,7 @@ def _skia_path(path, pathops):
     return result
 
 
-def union_preview_fills(layer, plan):
+def union_preview_fills(layer, plan, applied=False):
     """Subtract strokes from plain fills on the disposable preview.
 
     Keep fill contours together, so counter contours remain holes. The stroke
@@ -139,13 +139,15 @@ def union_preview_fills(layer, plan):
         return False
     for path in fills:
         layer.shapes.remove(path)
-    for path, _ in plan:
-        layer.shapes.remove(path)
+    if not applied:
+        for path, _ in plan:
+            layer.shapes.remove(path)
     for path in replacements:
         layer.shapes.append(path)
-    for _, outlines in plan:
-        for outline in outlines:
-            layer.shapes.append(outline)
+    if not applied:
+        for _, outlines in plan:
+            for outline in outlines:
+                layer.shapes.append(outline)
     return True
 
 

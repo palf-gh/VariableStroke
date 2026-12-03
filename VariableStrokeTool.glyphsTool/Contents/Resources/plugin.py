@@ -8,7 +8,7 @@ import time
 import traceback
 import uuid
 import objc
-from AppKit import (NSApp, NSBezierPath, NSColor, NSEvent, NSImage, NSMenu, NSMenuItem, NSObject,
+from AppKit import (NSAlert, NSApp, NSBezierPath, NSColor, NSEvent, NSImage, NSMenu, NSMenuItem, NSObject,
                     NSNotificationCenter,
                     NSThread, NSPasteboard, NSPasteboardTypePDF, NSData,
                     NSEventModifierFlagOption, NSEventModifierFlagShift,
@@ -16,7 +16,7 @@ from AppKit import (NSApp, NSBezierPath, NSColor, NSEvent, NSImage, NSMenu, NSMe
                     NSRoundLineCapStyle, NSRoundLineJoinStyle,
                     NSAttributedString, NSFont, NSFontAttributeName,
                     NSForegroundColorAttributeName)
-from GlyphsApp import (Glyphs, GSCallbackHandler, GSCustomParameter, GSComponent, OFFCURVE,
+from GlyphsApp import (Glyphs, GSCallbackHandler, GSCustomParameter, GSComponent, GSNode, OFFCURVE,
                        DOCUMENTOPENED, DOCUMENTWASSAVED, DOCUMENTDIDCLOSE, UPDATEINTERFACE,
                        DRAWBACKGROUND,
                        CONTEXTMENUCALLBACK, WINDOW_MENU)
@@ -40,6 +40,7 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            migrate_path, interpolate_layer,
                            convert_glyph, layer_state, LAYER_ITALIC_KEY,
                            expand_layer, generated, undo_disabled,
+                           STROKE_COMPONENTS_KEY, stroke_component_options, stroke_component_targets, generated_paths,
                            cleanup_legacy_layer, glyph_enabled, GLYPH_KEY, set_glyph_enabled,
                            normalize_layer, MASTER_WIDTH_KEY, master_default_width,
                            has_width_override, reset_width_overrides, STROKE_HEIGHT_KEY,
@@ -117,7 +118,7 @@ VIRTUAL_MODE_TITLES = (('continuous', 'Smooth', '連続'), ('step', 'Step', '段
 VIRTUAL_MODE_NAMES = tuple(mode for mode, _, _ in VIRTUAL_MODE_TITLES)
 TABS = (('node', 'Node', 'ノード'), ('caps', 'Caps', '線端'),
         ('corner', 'Corners', '角丸'), ('virtual', 'Virtual', '仮想'),
-        ('profile', 'Profile', 'プロファイル'))
+        ('profile', 'Profile', 'プロファイル'), ('component', 'Components', '部品'))
 TAB_NAMES = [item[0] for item in TABS]
 TAB_DEFAULTS_KEY = 'com.codex.VariableStroke.inspectorTab'
 # Must be an NSObject, not a Python str. Glyphs already stores GSGlyph / GSAnchor
@@ -876,6 +877,29 @@ def _invalidate(layer, paths=None):
             layer.elementDidChange_(path)
         except Exception:
             pass
+
+
+def _stroke_component_dependents(font, name):
+    for glyph in font.glyphs:
+        if not glyph_enabled(glyph):
+            continue
+        for layer in glyph.layers:
+            paths = [path for path in layer.paths if enabled(path) and not plain_fill(path)
+                     and any(spec.get('name') == name
+                             for spec in (path.attributes.get(STROKE_COMPONENTS_KEY) or ()))]
+            if paths:
+                yield layer, paths
+
+
+def _stroke_component_revision(layer):
+    # lastChange alone can have the same value for successive drag events.
+    return (
+        str(layer.parent.lastChange),
+        tuple((path.closed, tuple((node.type, node.position.x, node.position.y, node.smooth)
+                                  for node in path.nodes)) for path in layer.paths),
+        tuple((anchor.name, anchor.position.x, anchor.position.y) for anchor in layer.anchors),
+        tuple((component.componentName, tuple(component.transform)) for component in layer.components),
+    )
 
 
 def _cap_icon(style):
@@ -1880,6 +1904,10 @@ class VariableStrokeLayerProcessor(NSObject):
     def callOrder(self):
         return 0
 
+    @objc.python_method
+    def _invalidate_stem_thickness_outline(self):
+        self._stem_thickness_cache = None
+
     def stemThicknessOutlineRequest_(self, notification):
         """Give the reporter an expanded copy while keeping the editable centerlines."""
         with PROFILE.section('stem thickness outline request'):
@@ -1892,11 +1920,23 @@ class VariableStrokeLayerProcessor(NSObject):
             state = _glyph_state(source)
             if state is False or not any(enabled(path) for path in source.paths) and not state:
                 return
+            glyph = source.parent
+            revision = str(glyph.lastChange) if glyph is not None else None
+            cached = getattr(self, '_stem_thickness_cache', None)
+            if cached is not None and cached[0] == source and cached[1] == revision:
+                if cached[2] is not None:
+                    request.setObject_forKey_(cached[2], 'outlineLayer')
+                return
             defaults = master_defaults(_master_for(source), layer_is_lowercase(source))
             outline = source.copy()
-            with undo_disabled(getattr(source, 'parent', None),
-                               getattr(outline, 'parent', None)):
+            with undo_disabled(glyph):
+                # GSLayer.copy() detaches the layer from its glyph. Glyphs
+                # needs that parent to find and decompose corner and cap glyphs.
+                outline.setParent_(glyph)
                 expanded = expand_layer(outline, state, defaults, merge_fills=True)
+            # Mouse movement redraws the reporter without editing the glyph.
+            # Keep one read-only prepared layer and discard it on interface edits.
+            self._stem_thickness_cache = (source, revision, outline if expanded else None)
             if expanded:
                 request.setObject_forKey_(outline, 'outlineLayer')
         except Exception:
@@ -1964,6 +2004,24 @@ class VariableStrokeLayerProcessor(NSObject):
         return True, None
 
 
+def _selected_component_node(layer, selected):
+    if layer is None or len(selected) != 1 or not glyph_enabled(layer.parent):
+        return None
+    node = next(iter(selected))
+    if not isinstance(node, GSNode) or node.type == OFFCURVE:
+        return None
+    path = node.parent
+    if path is None or not enabled(path) or plain_fill(path):
+        return None
+    nodes = [candidate for candidate in path.nodes if candidate.type != OFFCURVE]
+    return path, nodes.index(node)
+
+
+def _stroke_component_modes():
+    return [(0, _loc('Left', '左')), (2, _loc('Center', '中央')),
+            (1, _loc('Right', '右')), (4, _loc('Fixed', '固定'))]
+
+
 class VariableStrokeContextMenu(NSObject):
     def initWithTool_(self, tool):
         self = objc.super(VariableStrokeContextMenu, self).init()
@@ -2016,11 +2074,127 @@ class VariableStrokeContextMenu(NSObject):
         reset.setRepresentedObject_(glyphs)
         reset.setEnabled_(bool(glyphs))
         submenu.addItem_(reset)
+        self._add_component_menu(submenu, layers)
         parent = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(_loc('Variable Stroke', '可変ストローク'), None, '')
         parent.setRepresentedObject_(self._menu_marker)
         parent.setSubmenu_(submenu)
         menu.addItem_(NSMenuItem.separatorItem())
         menu.addItem_(parent)
+
+    @objc.python_method
+    def _add_component_menu(self, menu, layers):
+        if len(layers) != 1:
+            return
+        layer = layers[0]
+        glyph = layer.parent
+        if not glyph_enabled(glyph):
+            return
+        target = _selected_component_node(layer, set(layer.selection))
+        if target is None:
+            return
+        path, index = target
+        try:
+            defaults = layer_defaults(layer)
+            outlines = generated_paths(path, defaults)
+        except ValueError:
+            return
+        for side, title in (('left', _loc('Left Corner', '左の角')),
+                            ('right', _loc('Right Corner', '右の角')),
+                            ('cap', _loc('Cap Component', 'キャップコンポーネント'))):
+            prefix = '_cap.' if side == 'cap' else '_corner.'
+            choices = NSMenu.alloc().initWithTitle_(title)
+            current = next((item for item in
+                            (path.attributes.get(STROKE_COMPONENTS_KEY) or ())
+                            if int(item['node']) == index and item['side'] == side), {})
+            existing = str(current.get('name', ''))
+            eligible = stroke_component_targets(path, outlines, index, side, defaults) is not None
+            if not eligible and not existing:
+                continue
+            names = sorted(str(g.name) for g in glyph.parent.glyphs
+                           if eligible and g.name.startswith(prefix))
+            for name in ['', *names]:
+                item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    name or _loc('None', 'なし'), 'strokeComponent:', '')
+                item.setTarget_(self)
+                item.setRepresentedObject_([layer, path, index, side, name])
+                item.setState_(int(name == existing))
+                choices.addItem_(item)
+            if existing:
+                choices.addItem_(NSMenuItem.separatorItem())
+                settings = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    _loc('Alignment and Scale…', 'スナップと倍率…'), 'strokeComponentSettings:', '')
+                settings.setTarget_(self)
+                settings.setRepresentedObject_([layer, path, index, side, dict(current)])
+                choices.addItem_(settings)
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, None, '')
+            item.setSubmenu_(choices)
+            menu.addItem_(item)
+
+    def strokeComponent_(self, sender):
+        layer, path, index, side, name = sender.representedObject()
+        self._set_stroke_component(layer, path, index, side, name)
+
+    def strokeComponentSettings_(self, sender):
+        layer, path, index, side, spec = sender.representedObject()
+        modes = _stroke_component_modes()
+        alignment, fit = stroke_component_options(spec, side)
+        panel = Group((0, 0, 270, 114))
+        panel.snapLabel = TextBox((0, 4, 100, 20), _loc('Alignment', 'スナップ'))
+        panel.snap = PopUpButton((105, 0, 160, 24), [label for _, label in modes])
+        panel.snap.set(next((i for i, (mode, _) in enumerate(modes)
+                             if mode == alignment), 0))
+        panel.fit = CheckBox((105, 88, 160, 20), _loc('Fit', 'フィット'), value=fit)
+        scale = spec.get('scale', (100, 100))
+        panel.xLabel = TextBox((0, 34, 100, 20), _loc('Horizontal %', '横倍率 %'))
+        panel.yLabel = TextBox((0, 63, 100, 20), _loc('Vertical %', '縦倍率 %'))
+        panel.x = EditText((105, 30, 160, 24), '%g' % float(scale[0]))
+        panel.y = EditText((105, 59, 160, 24), '%g' % float(scale[1]))
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(str(spec['name']))
+        alert.setAccessoryView_(panel.getNSView())
+        alert.addButtonWithTitle_(_loc('Apply', '適用'))
+        alert.addButtonWithTitle_(_loc('Cancel', 'キャンセル'))
+        while alert.runModal() == 1000:
+            try:
+                values = [float(field.get().strip().rstrip('%')) for field in (panel.x, panel.y)]
+                if all(math.isfinite(value) and value != 0 for value in values):
+                    self._set_stroke_component(layer, path, index, side, spec['name'],
+                                               {'scale': values, 'alignment': modes[panel.snap.get()][0],
+                                                'fit': bool(panel.fit.get())})
+                    return
+            except ValueError:
+                pass
+            alert.setInformativeText_(_loc('Enter nonzero percentages.', '0 以外の倍率を入力してください。'))
+
+    @objc.python_method
+    def _set_stroke_component(self, layer, path, index, side, name, settings=None):
+        index, side, name = int(index), str(side), str(name)
+        path_index = list(layer.paths).index(path)
+        types = [node.type for node in path.nodes]
+        glyph = layer.parent
+        glyph.beginUndo()
+        try:
+            for sibling in glyph.layers:
+                if sibling != layer and not (sibling.isMasterLayer or sibling.isSpecialLayer):
+                    continue
+                if path_index >= len(sibling.paths):
+                    continue
+                target = sibling.paths[path_index]
+                if (not enabled(target) or target.closed != path.closed or
+                        [node.type for node in target.nodes] != types):
+                    continue
+                specs = [dict(item) for item in
+                         (target.attributes.get(STROKE_COMPONENTS_KEY) or ())
+                         if int(item['node']) != index or
+                         (str(item['side']) != side and
+                          (not name or 'cap' not in (side, str(item['side']))))]
+                if name:
+                    specs.append(dict(node=index, side=side, name=name, **(settings or {})))
+                target.attributes[STROKE_COMPONENTS_KEY] = specs
+                _invalidate(sibling, [target])
+        finally:
+            glyph.endUndo()
+        Glyphs.redraw()
 
     def turnOn_(self, sender):
         self._set_glyphs(sender.representedObject(), True)
@@ -2531,8 +2705,12 @@ class VariableStrokeTool(SelectTool):
         self._profile_editor = None
         self._reset_window = None
         self._profile_ids = []  # popup index -> profile id (None: no profile)
+        self._component_selection = None
+        self._component_source = None
+        self._component_rows = {}
         self._refresh_pending = False
         self._check_pending = False
+        self._component_refresh_pending = False
         self._incompatible = (None, {})  # (glyph id, master_incompatibilities)
         self._moving_nodes = False  # a plain node drag is in progress
         self._virtual_selected = None  # (path, stable virtual id)
@@ -2572,7 +2750,7 @@ class VariableStrokeTool(SelectTool):
                                        bordered=False, callback=self.resetWidthFromInspector_)
         group.eyedropper = ImageButton((239, 5, 18, 18), imageObject=_eyedropper_icon(),
                                        bordered=False, callback=self.sampleFromInspector_)
-        group.tabs = SegmentedButton((width_px - 341, 4, 310, 20),
+        group.tabs = SegmentedButton((260, 4, width_px - 287, 20),
                                      [{'title': _loc(english, japanese)}
                                       for _, english, japanese in TABS],
                                      callback=self.tabFromInspector_, sizeStyle='small')
@@ -2766,6 +2944,40 @@ class VariableStrokeTool(SelectTool):
             'Width along the stroke, times the node widths. Shared by every master.',
             'ストローク全体に沿った太さの倍率（ノードの太さに掛け合わせ）。全マスター共通です。'),
             sizeStyle='small')
+
+        components = group.componentTab = Group((0, TAB_TOP, -0, 72))
+        components.note = TextBox((6, 4, -6, 17),
+                                  _loc('Select one stroke node.', 'ストロークのノードを1つ選択してください。'),
+                                  sizeStyle='small')
+        for row_index, (side, label) in enumerate((
+                ('left', _loc('Left corner', '左の角')),
+                ('right', _loc('Right corner', '右の角')),
+                ('cap', _loc('Cap', 'キャップ')))):
+            row = Group((0, row_index * 24, -0, 24))
+            setattr(components, side, row)
+            row.label = TextBox((6, 4, 76, 15), label, sizeStyle='small')
+            row.name = PopUpButton((84, 0, 160, 22), [], sizeStyle='small',
+                                   callback=lambda sender, side=side:
+                                       self._edit_inspector_component(side, 'name', sender))
+            row.snapLabel = TextBox((250, 4, 64, 15), _loc('Snap', 'スナップ'), sizeStyle='small')
+            row.snap = PopUpButton((314, 0, 70, 22), [], sizeStyle='small',
+                                   callback=lambda sender, side=side:
+                                       self._edit_inspector_component(side, 'snap', sender))
+            row.fit = CheckBox((387, 2, 63, 19), _loc('Fit', 'フィット'), sizeStyle='small',
+                               callback=lambda sender, side=side:
+                                   self._edit_inspector_component(side, 'fit', sender))
+            row.xLabel = TextBox((453, 4, 30, 15), 'X %', sizeStyle='small')
+            row.x = EditText((481, 0, 39, 20), sizeStyle='small', continuous=False,
+                             callback=lambda sender, side=side:
+                                 self._edit_inspector_component(side, 'x', sender))
+            row.yLabel = TextBox((521, 4, 30, 15), 'Y %', sizeStyle='small')
+            row.y = EditText((549, 0, 45, 20), sizeStyle='small', continuous=False,
+                             callback=lambda sender, side=side:
+                                 self._edit_inspector_component(side, 'y', sender))
+            row.x.getNSTextField().setToolTip_(_loc(
+                'Negative values flip horizontally.', '負の値で左右反転します。'))
+            row.y.getNSTextField().setToolTip_(_loc(
+                'Negative values flip vertically.', '負の値で上下反転します。'))
 
         group.widthReset.getNSButton().setToolTip_(
             _loc('Follow the master default width and height', 'マスターの既定の幅・高さに戻す'))
@@ -3019,7 +3231,7 @@ class VariableStrokeTool(SelectTool):
         group = self.infoBoxWindow.group
         for tab, view in (('node', group.nodeTab), ('caps', group.capsTab),
                           ('corner', group.cornerTab), ('virtual', group.virtualTab),
-                          ('profile', group.profileTab)):
+                          ('profile', group.profileTab), ('component', group.componentTab)):
             view.show(tab == name and not self._sampling)
         group.sampleStatus.show(self._sampling)
         group.tabs.set(TAB_NAMES.index(name))
@@ -3286,6 +3498,7 @@ class VariableStrokeTool(SelectTool):
     @objc.python_method
     @_timed('update callback')
     def _on_update(self, notification=None):
+        self._layer_processor._invalidate_stem_thickness_outline()
         try:
             self._frame_profile = bool(Glyphs.defaults[PROFILE_KEY])
         except Exception:
@@ -3299,6 +3512,7 @@ class VariableStrokeTool(SelectTool):
         # Instances can be added or replaced in Font Info without activating
         # this tool again. Keep their filters in sync before the next export.
         self._sync_export_filters()
+        layer = None
         if not self._normalizing:
             self._normalizing = True
             try:
@@ -3317,13 +3531,50 @@ class VariableStrokeTool(SelectTool):
                 pass
             finally:
                 self._normalizing = False
+        if not self._component_refresh_pending and (self._component_source is not None or
+                (layer is not None and layer.parent is not None and
+                 layer.parent.name.startswith(('_corner.', '_cap.')))):
+            self._component_refresh_pending = True
+            self.performSelector_withObject_afterDelay_('deferredComponentRefresh:', None, 0.0)
         if not self._check_pending:
             self._check_pending = True
-            self.performSelector_withObject_afterDelay_('deferredCompatibility:', None, 0.0)
+            self.performSelector_withObject_afterDelay_('deferredCompatibility:', None, 0.1)
         # Several updates can arrive for one event; refresh the panel once after it.
         if not self._refresh_pending and self._is_current():
             self._refresh_pending = True
             self.performSelector_withObject_afterDelay_('deferredRefresh:', None, 0.0)
+
+    @objc.python_method
+    def _refresh_stroke_component_dependents(self, layer):
+        glyph = layer.parent if layer is not None else None
+        if glyph is None or not glyph.name.startswith(('_corner.', '_cap.')):
+            self._component_source = None
+            return
+        name = str(glyph.name)
+        key = (objc.pyobjc_id(glyph), name)
+        revision = (objc.pyobjc_id(layer), _stroke_component_revision(layer))
+        previous = self._component_source
+        if previous is None or previous[0] != key:
+            dependents = list(_stroke_component_dependents(glyph.parent, name))
+        else:
+            if previous[1] == revision:
+                return
+            dependents = previous[2]
+        # Record before invalidation, which can trigger another interface update.
+        self._component_source = (key, revision, dependents)
+        for target, paths in dependents:
+            _invalidate(target, paths)
+        if dependents:
+            Glyphs.redraw()
+
+    def deferredComponentRefresh_(self, sender):
+        self._component_refresh_pending = False
+        try:
+            font = Glyphs.font
+            layer = font.currentTab.activeLayer() if font and font.currentTab else None
+            self._refresh_stroke_component_dependents(layer)
+        except Exception:
+            print(traceback.format_exc())
 
     def deferredCompatibility_(self, sender):
         # Why masters are incompatible (Glyphs only says that they are): checked
@@ -3366,6 +3617,8 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def _on_document_closed(self, notification=None):
+        self._layer_processor._invalidate_stem_thickness_outline()
+        self._component_source = None
         try:
             document = notification.object()
             font = document.font if document is not None else None
@@ -3581,6 +3834,19 @@ class VariableStrokeTool(SelectTool):
         # A path shown as a fill has nothing for the stroke fields to edit.
         if paths and all(plain_fill(path) for path in paths):
             editable = False
+        component_target = _selected_component_node(layer, selected)
+        component_selection = (layer, *component_target) if component_target else None
+        component_specs = ()
+        if component_target:
+            path, index = component_target
+            component_specs = tuple(dict(spec) for spec in
+                                    (path.attributes.get(STROKE_COMPONENTS_KEY) or ())
+                                    if int(spec['node']) == index)
+        if component_selection != self._component_selection:
+            self._component_selection = component_selection
+            if component_specs and not self._sampling:
+                self._tab = 'component'
+                self._show_tab(self._tab)
         tab = self._tab
         # Only the stroke row and the visible tab are read and compared.
         if not editable:
@@ -3590,7 +3856,11 @@ class VariableStrokeTool(SelectTool):
                   tuple(stroke_height(path) for path in paths),
                   tuple(has_width_override(path) for path in paths),
                   tuple(has_height_override(path) for path in paths))
-        if tab == 'virtual':
+        if tab == 'component':
+            names = tuple(str(g.name) for g in layer.parent.parent.glyphs
+                          if g.name.startswith(('_corner.', '_cap.'))) if component_target else ()
+            details = (component_selection, component_specs, names)
+        elif tab == 'virtual':
             virtual_path, virtual_spec = self._virtual_current(layer)
             details = (id(virtual_path) if virtual_path is not None else None,
                        tuple(sorted((key, tuple(sorted(value.items())) if isinstance(value, dict)
@@ -3654,7 +3924,9 @@ class VariableStrokeTool(SelectTool):
         try:
             self._show_stroke_row(group, layer, active, editable, stroke)
             self._show_path_kind(group, active, path_kinds)
-            if tab == 'virtual':
+            if tab == 'component':
+                self._show_component_tab(group.componentTab, layer, component_target, component_specs, names)
+            elif tab == 'virtual':
                 self._show_virtual_tab(group.virtualTab, editable, virtual_spec)
             elif tab == 'node':
                 self._show_node_tab(group.nodeTab, editable, details)
@@ -3668,6 +3940,89 @@ class VariableStrokeTool(SelectTool):
                            for name, field in self._fields.items()}
         finally:
             self._updating_ui = False
+
+    @objc.python_method
+    def _show_component_tab(self, panel, layer, target, specs, names):
+        self._component_rows.clear()
+        outlines = ()
+        if target is not None:
+            path, index = target
+            try:
+                defaults = layer_defaults(layer)
+                outlines = generated_paths(path, defaults)
+            except ValueError:
+                pass
+        for side in ('left', 'right', 'cap'):
+            row = getattr(panel, side)
+            spec = next((spec for spec in specs if spec['side'] == side), {})
+            name = str(spec.get('name', ''))
+            eligible = bool(outlines) and stroke_component_targets(path, outlines, index, side, defaults) is not None
+            row.show(bool(eligible or name))
+            if not eligible and not name:
+                continue
+            prefix = '_cap.' if side == 'cap' else '_corner.'
+            choices = [''] + sorted(candidate for candidate in names
+                                    if eligible and candidate.startswith(prefix))
+            if name not in choices:
+                choices.append(name)
+            modes = _stroke_component_modes()
+            alignment, fit = stroke_component_options(spec, side)
+            scale = spec.get('scale', (100, 100))
+            row.name.setItems([_loc('None', 'なし')] + choices[1:])
+            row.name.set(choices.index(name))
+            row.snap.setItems([label for _, label in modes])
+            row.snap.set(next((i for i, (mode, _) in enumerate(modes) if mode == alignment), 0))
+            row.snap.enable(bool(name))
+            row.fit.set(fit)
+            row.fit.enable(bool(name))
+            for field, value in zip((row.x, row.y), scale):
+                field.set('%g' % float(value))
+                field.enable(bool(name))
+            self._component_rows[side] = (choices, modes, name, alignment, scale, fit)
+        panel.note.set(_loc('No component slots on this node.', 'このノードには部品の取り付け先がありません。')
+                       if target else _loc('Select one stroke node.', 'ストロークのノードを1つ選択してください。'))
+        panel.note.show(not self._component_rows)
+
+    @objc.python_method
+    def _edit_inspector_component(self, side, field, sender):
+        if self._updating_ui or self._tab != 'component' or side not in self._component_rows:
+            return
+        layer = self._layer()
+        target = _selected_component_node(layer, set(layer.selection)) if layer is not None else None
+        if target is None or (layer, *target) != self._component_selection:
+            return
+        path, index = target
+        choices, modes, name, alignment, scale, fit = self._component_rows[side]
+        if field == 'name':
+            choice = sender.get()
+            if not 0 <= choice < len(choices) or choices[choice] == name:
+                return
+            name = choices[choice]
+        elif name:
+            values = [float(value) for value in scale]
+            if field == 'snap':
+                choice = sender.get()
+                if not 0 <= choice < len(modes) or modes[choice][0] == alignment:
+                    return
+                alignment = modes[choice][0]
+            elif field == 'fit':
+                fit = bool(sender.get())
+            else:
+                axis = 0 if field == 'x' else 1
+                try:
+                    value = float(sender.get().strip().rstrip('%'))
+                except ValueError:
+                    value = 0
+                if not math.isfinite(value) or value == 0:
+                    sender.set('%g' % values[axis])
+                    return
+                if value == values[axis]:
+                    return
+                values[axis] = value
+            scale = values
+        settings = {'scale': list(scale), 'alignment': alignment, 'fit': fit}
+        self._menu_callback._set_stroke_component(layer, path, index, side, name, settings)
+        self._refresh_ui()
 
     @objc.python_method
     def _show_path_kind(self, group, active, kinds):
