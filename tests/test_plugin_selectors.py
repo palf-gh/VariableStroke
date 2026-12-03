@@ -10,6 +10,37 @@ PLUGIN = Path(__file__).resolve().parents[1] / 'VariableStrokeTool.glyphsTool/Co
 
 
 class SelectorTests(unittest.TestCase):
+    def test_export_filters_follow_new_and_replaced_instances(self):
+        module = ast.parse(PLUGIN.read_text())
+        ensure = next(n for n in module.body if isinstance(n, ast.FunctionDef)
+                      and n.name == '_ensure_export_filter')
+        plugin = next(n for n in module.body if isinstance(n, ast.ClassDef)
+                      and n.name == 'VariableStrokeTool')
+        sync = next(n for n in plugin.body if isinstance(n, ast.FunctionDef)
+                    and n.name == '_sync_export_filters')
+        sync.decorator_list = []
+        namespace = {'_STROKE_FONTS': {}, 'EXPORT_FILTER': 'VariableStrokeExport',
+                     'GSCustomParameter': lambda name, value: types.SimpleNamespace(
+                         name=name, value=value)}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[ensure, sync], type_ignores=[])),
+                     str(PLUGIN), 'exec'), namespace)
+        instance = lambda: types.SimpleNamespace(customParameters=[])
+        font = types.SimpleNamespace(instances=[instance()])
+        namespace['Glyphs'] = types.SimpleNamespace(fonts=[font])
+        owner = types.SimpleNamespace(_syncing_export=False, _font_has_strokes=lambda f: True)
+        run = lambda: namespace['_sync_export_filters'](owner)
+        run()
+        font.instances.append(instance())
+        run()
+        font.instances[-1] = instance()  # the count has not changed
+        run()
+        font.instances[0].customParameters.pop()
+        run()
+        run()  # no duplicates
+        for style in font.instances:
+            self.assertEqual([p.name for p in style.customParameters],
+                             ['PreInterpolationFilter', 'Filter'])
+
     def test_virtual_add_skips_incompatible_masters(self):
         module = ast.parse(PLUGIN.read_text())
         plugin = next(node for node in module.body if isinstance(node, ast.ClassDef)

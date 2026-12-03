@@ -2518,7 +2518,7 @@ class VariableStrokeTool(SelectTool):
         self._drag = None
         self._angle_visual_node = None
         self._angle_visual_angle = 0.0
-        self._instance_counts = {}
+        self._syncing_export = False
         self._updating_ui = False
         self._last_ui_state = None
         self.generalContextMenus = []
@@ -3296,6 +3296,9 @@ class VariableStrokeTool(SelectTool):
         # layer scan and inspector refresh on every mouse event stalls drawing.
         if getattr(self, '_drag', None) is not None or self._moving_nodes:
             return  # mouseUp_ catches up once
+        # Instances can be added or replaced in Font Info without activating
+        # this tool again. Keep their filters in sync before the next export.
+        self._sync_export_filters()
         if not self._normalizing:
             self._normalizing = True
             try:
@@ -3365,6 +3368,9 @@ class VariableStrokeTool(SelectTool):
     def _on_document_closed(self, notification=None):
         try:
             document = notification.object()
+            font = document.font if document is not None else None
+            if font is not None:
+                _STROKE_FONTS.pop(id(font), None)
             url = document.fileURL() if document is not None else None
             start_thumbnails.note_closed(url.path() if url is not None else None)
         except Exception:
@@ -3372,6 +3378,7 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def _on_document_saved(self, notification=None):
+        self._sync_export_filters()
         try:
             _start_window_preview(notification.object().font)
             _file_icon(notification.object().font)
@@ -3478,15 +3485,23 @@ class VariableStrokeTool(SelectTool):
         return _STROKE_FONTS[key]
 
     @objc.python_method
+    def _sync_export_filters(self):
+        # Count alone misses replaced instances and removed parameters. Check the
+        # actual parameters, including variable styles, and guard reentrant UI
+        # notifications caused by adding a parameter.
+        if self._syncing_export:
+            return
+        self._syncing_export = True
+        try:
+            for font in list(Glyphs.fonts):
+                if self._font_has_strokes(font):
+                    _ensure_export_filter(font)
+        finally:
+            self._syncing_export = False
+
+    @objc.python_method
     def _sync_export(self, notification=None):
-        # The export filters are custom parameters of each instance; add them when a
-        # font uses strokes and its instances changed.
-        for font in list(Glyphs.fonts):
-            count = len(font.instances)
-            if self._instance_counts.get(id(font)) == count or not self._font_has_strokes(font):
-                continue
-            self._instance_counts[id(font)] = count
-            _ensure_export_filter(font)
+        self._sync_export_filters()
         self._refresh_ui()
 
     @objc.python_method

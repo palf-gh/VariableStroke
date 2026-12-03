@@ -7,9 +7,10 @@ from GlyphsApp import Glyphs
 from GlyphsApp.plugins import FilterWithoutDialog
 from glyphs_bridge import (convert_layer, convert_glyph, convert_glyph_cached,
                            master_incompatibilities, describe_incompatibility,
-                           drop_empty_segments, CONVERSION_STATS)
+                           drop_empty_segments, is_outline, CONVERSION_STATS)
 from outline_union import union_layer_outlines
 from export_settings import remove_overlap_enabled
+import compatible_quadratic
 
 
 def _is_master_layer(layer):
@@ -98,6 +99,7 @@ class VariableStrokeExport(FilterWithoutDialog):
             return
         for glyph in list(font.glyphs):
             _convert_masters(glyph)
+            compatible_quadratic.convert_glyph(glyph, is_outline)
 
     @objc.signature(b'v@:@@')
     def processGlyph_withArguments_(self, glyph, arguments):
