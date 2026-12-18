@@ -1000,5 +1000,59 @@ class StrokeResetTests(unittest.TestCase):
         self.assertEqual(choose([], [], 'open-layer', lambda glyph: None, False), ['open-layer'])
 
 
+class CompareStringHookTests(unittest.TestCase):
+    """-[GSLayer compareString] runs for every layer of every interpolation."""
+
+    def setUp(self):
+        module = ast.parse(PLUGIN.read_text())
+        functions = [node for node in module.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ('_stroke_suffix', '_hook_compare_string')]
+        self.enabled_calls = []
+        installed = {}
+
+        def original(layer):
+            return 'native'
+        original.signature = b'@16@0:8'
+        layer_class = types.SimpleNamespace(instanceMethodForSelector_=lambda name: original)
+
+        def glyph_enabled(glyph):
+            self.enabled_calls.append(glyph)
+            return True
+
+        self.namespace = {
+            '_hooked_compare': [], '_STROKE_FONTS': {}, '_SUFFIXES': {},
+            '_SUFFIX_CACHE_SIZE': 10, 'traceback': None,
+            'glyph_enabled': glyph_enabled,
+            'NSThread': types.SimpleNamespace(isMainThread=lambda: True),
+            'objc': types.SimpleNamespace(
+                lookUpClass=lambda name: layer_class,
+                selector=lambda function, selector, signature: function,
+                classAddMethod=lambda cls, name, method: installed.update({name: method})),
+        }
+        exec(compile(ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[])),
+                     str(PLUGIN), 'exec'), self.namespace)
+        self.namespace['_hook_compare_string']()
+        self.compare = installed[b'compareString']
+
+    def test_touches_nothing_without_a_stroke_font(self):
+        reads = []
+
+        class Watched:
+            def __getattr__(self, name):
+                reads.append(name)
+                return None
+
+        self.namespace['_STROKE_FONTS'].update({1: False})
+        self.assertEqual(self.compare(Watched()), 'native')
+        self.assertEqual(reads, [])
+
+    def test_alternate_layers_skip_the_glyph_lookup(self):
+        self.namespace['_STROKE_FONTS'].update({1: True})
+        smart_layer = types.SimpleNamespace(isMasterLayer=False, isSpecialLayer=False,
+                                            parent=object())
+        self.assertEqual(self.compare(smart_layer), 'native')
+        self.assertEqual(self.enabled_calls, [])
+
+
 if __name__ == '__main__':
     unittest.main()

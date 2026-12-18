@@ -420,11 +420,13 @@ def _stroke_suffix(layer):
     if not NSThread.isMainThread():
         return ''
     try:
+        # Layer kind before the glyph's userData: smart component and other
+        # alternate layers are the bulk of the calls and are never compared.
+        if not (layer.isMasterLayer or layer.isSpecialLayer):
+            return ''  # interpolated layers are not compared
         glyph = layer.parent
         if glyph is None or not glyph_enabled(glyph):
             return ''
-        if not (layer.isMasterLayer or layer.isSpecialLayer):
-            return ''  # interpolated layers are not compared
         font = glyph.parent
         if font is None or font.parent is None:
             return ''
@@ -455,6 +457,12 @@ def _hook_compare_string():
 
     def wrapper(self, original=original):
         result = original(self)
+        # Glyphs calls this for every layer of every interpolation, smart
+        # components included: opening a CJK font built from nested smart
+        # components makes millions of calls. Without a font known to use
+        # strokes (see _STROKE_FONTS) return before touching any Glyphs object.
+        if True not in _STROKE_FONTS.values():
+            return result
         try:
             suffix = _stroke_suffix(self)
         except Exception:
