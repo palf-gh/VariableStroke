@@ -1016,6 +1016,22 @@ class GeometryTests(unittest.TestCase):
         self.assertGreater(stem[1][1], 360)  # trimmed where the hook's edge meets it
         self.assertLess(length(sub(short[-1], short[0])), 1.0)
 
+    def test_short_segment_before_a_corner_keeps_the_bar_level(self):
+        # Z: the diagonal, a vertical only 2 units long, then the bottom bar.
+        # The short piece's inner offset lies inside the bar, so the diagonal's
+        # inner edge meets the bar's top edge directly; the bar must not taper.
+        nib = (32, 30, 0)
+        segments = [('line', ((269, 1533), (41, 17)), nib, nib),
+                    ('line', ((41, 17), (41, 15)), nib, nib),
+                    ('line', ((41, 15), (269, 15)), nib, nib)]
+        contour = outline_curves(segments)[0]
+        bar = contour[2][1]
+        self.assertAlmostEqual(bar[0][1], 30.0, delta=0.01)
+        self.assertAlmostEqual(bar[-1][1], 30.0, delta=0.01)
+        self.assertGreater(bar[0][0], 57.5)  # on the diagonal's edge, past the short piece
+        short = contour[1][1]
+        self.assertLess(length(sub(short[-1], short[0])), 1e-6)
+
     def test_sharp_miter_reaches_its_crossing_and_keeps_the_stroke_centred(self):
         # A line meeting a curve at a sharp angle: both edges go straight on to
         # their crossing, so near the corner the centerline stays in the middle.
@@ -1101,6 +1117,47 @@ class GeometryTests(unittest.TestCase):
         settle_ribbon(contours, segments, edges, False)
         self.assertEqual(contours[0], before)
 
+    def test_curve_fit_is_reused_until_the_join_changes(self):
+        from unittest.mock import patch
+        import variable_stroke_core as core
+
+        points = ((2, 7), (40, 94), (80, 29), (103, 42))
+        first = core._Side('cubic', points, 38, 41, 1)
+        expected = first.piece()
+        other = core._Side('cubic', points, 38, 41, 1)
+        with patch.object(other, '_fit_piece', wraps=other._fit_piece) as fit:
+            self.assertEqual(other.piece(), expected)
+            fit.assert_not_called()
+            other.start = core.add(other.start, (4, -3))
+            self.assertNotEqual(other.piece(), expected)
+            fit.assert_called_once()
+
+    def test_ribbon_hit_matches_full_scan_on_folded_curves(self):
+        import random
+        import variable_stroke_core as core
+
+        rng = random.Random(812)
+        curves = [((-10, 4), (60, 20), (-60, -30), (10, 6)),
+                  ((0, -10), (0, 20), (0, -30), (0, 10))]
+        curves.extend(tuple((rng.uniform(-100, 100), rng.uniform(-100, 100))
+                            for _ in range(4)) for _ in range(100))
+        for points in curves:
+            for offset in (-10, 0, 10):
+                samples = [core.cubic(*points, i / 96) for i in range(97)]
+                hits = []
+                for (x0, y0), (x1, y1) in zip(samples, samples[1:]):
+                    a, b = x0 - offset, x1 - offset
+                    if a * b <= 0:
+                        span = abs(a) + abs(b)
+                        hits.append(y1 if span < 1e-12 else
+                                    y0 * (abs(b) / span) + y1 * (abs(a) / span))
+                expected = min(hits, key=abs) if hits else None
+                actual = core._ribbon_hit(points, (offset, 0), (1, 0), (0, 1))
+                if expected is None:
+                    self.assertIsNone(actual)
+                else:
+                    self.assertAlmostEqual(actual, expected)
+
     def test_ribbon_loss_samples_each_candidate_curve_once(self):
         from unittest.mock import patch
         import variable_stroke_core as core
@@ -1110,7 +1167,8 @@ class GeometryTests(unittest.TestCase):
         targets = core._ribbon_targets(segment)
         with patch.object(core, 'cubic', wraps=core.cubic) as sample:
             self.assertIsNotNone(core._ribbon_loss(left, right, segment, targets))
-        self.assertEqual(sample.call_count, 194)
+        self.assertLess(sample.call_count, 194)
+        self.assertEqual(len(set(call.args for call in sample.call_args_list)), sample.call_count)
 
     def test_inflected_spine_is_brought_back_onto_the_nib(self):
         """Thin s: the spine's one cubic thickens and drifts; handle lengths
@@ -1157,6 +1215,26 @@ class GeometryTests(unittest.TestCase):
         settle_ribbon(contours, segments, edges, False, skip={2, 3})
         self.assertEqual(contours, held)
         settle_ribbon(contours, segments, edges, False)
+        from variable_stroke_core import _fit_ribbon_scales
+
+        def shifted(points):
+            return tuple((x + 327, y - 172) for x, y in points)
+
+        moved = [[(kind, shifted(points)) for kind, points in contour] for contour in held]
+        moved_segments = [(kind, shifted(points), start, end)
+                          for kind, points, start, end in segments]
+        moved_edges = {index: shifted(pair) for index, pair in edges.items()}
+        before_move = _fit_ribbon_scales.cache_info()
+        settle_ribbon(moved, moved_segments, moved_edges)
+        after_move = _fit_ribbon_scales.cache_info()
+        self.assertGreater(after_move.hits, before_move.hits)
+        self.assertEqual(after_move.misses, before_move.misses)
+        for contour, moved_contour in zip(contours, moved):
+            for (_, points), (_, moved_points) in zip(contour, moved_contour):
+                for expected, actual in zip(shifted(points), moved_points):
+                    self.assertAlmostEqual(expected[0], actual[0])
+                    self.assertAlmostEqual(expected[1], actual[1])
+
         left = next(piece[1] for piece in contours[0]
                     if piece[0] == 'cubic' and length(sub(piece[1][0], edges[2][0])) < 0.6)
         right = next(piece[1] for piece in contours[0]

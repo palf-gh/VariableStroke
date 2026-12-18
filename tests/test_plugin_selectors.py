@@ -198,13 +198,13 @@ class SelectorTests(unittest.TestCase):
         inspector = types.SimpleNamespace(
             _updating_ui=False, _tab='component', _component_selection=(layer, path, 2),
             _component_rows={'left': (['', '_corner.A'], [(None, 'Default'), (1, 'Right')],
-                                      '_corner.A', 1, (100, 125), False)},
+                                      '_corner.A', 1, (100, 125), False, False)},
             _layer=lambda: layer, _refresh_ui=lambda: None,
             _menu_callback=types.SimpleNamespace(_set_stroke_component=lambda *args: writes.append(args)))
         sender = types.SimpleNamespace(get=lambda: '-100%', set=lambda value: None)
         namespace[method.name](inspector, 'left', 'x', sender)
         self.assertEqual(writes, [(layer, path, 2, 'left', '_corner.A',
-                                   {'alignment': 1, 'scale': [-100, 125], 'fit': False})])
+                                   {'alignment': 1, 'scale': [-100, 125], 'fit': False, 'smooth': False})])
 
         target = (path, 3)
         namespace[method.name](inspector, 'left', 'x', sender)

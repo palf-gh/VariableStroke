@@ -12,7 +12,7 @@ from AppKit import (NSAlert, NSApp, NSBezierPath, NSColor, NSEvent, NSImage, NSM
                     NSNotificationCenter,
                     NSThread, NSPasteboard, NSPasteboardTypePDF, NSData,
                     NSEventModifierFlagOption, NSEventModifierFlagShift,
-                    NSEventModifierFlagCommand,
+                    NSEventModifierFlagCommand, NSEventTypeLeftMouseDragged,
                     NSRoundLineCapStyle, NSRoundLineJoinStyle,
                     NSAttributedString, NSFont, NSFontAttributeName,
                     NSForegroundColorAttributeName)
@@ -40,7 +40,9 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            migrate_path, interpolate_layer,
                            convert_glyph, layer_state, LAYER_ITALIC_KEY,
                            expand_layer, generated, undo_disabled,
-                           STROKE_COMPONENTS_KEY, stroke_component_options, stroke_component_targets, generated_paths,
+                           STROKE_COMPONENTS_KEY, stroke_component_options, stroke_component_targets,
+                           stroke_component_specs, stroke_component_anchor,
+                           bind_stroke_component_anchors, generated_paths, flag,
                            cleanup_legacy_layer, glyph_enabled, GLYPH_KEY, set_glyph_enabled,
                            normalize_layer, MASTER_WIDTH_KEY, master_default_width,
                            has_width_override, reset_width_overrides, STROKE_HEIGHT_KEY,
@@ -1908,6 +1910,38 @@ class VariableStrokeLayerProcessor(NSObject):
     def _invalidate_stem_thickness_outline(self):
         self._stem_thickness_cache = None
 
+    @objc.python_method
+    def _begin_move_preview(self, layer):
+        glyph = layer.parent if layer is not None else None
+        if glyph is not None and glyph_enabled(glyph):
+            self._moving_outline_cache = (glyph, layer.layerId, {})
+
+    @objc.python_method
+    def _end_move_preview(self):
+        self._moving_outline_cache = None
+        self._native_move_cache = None
+
+    @objc.python_method
+    def _move_cache_for(self, layer):
+        key = (layer.parent, layer.layerId)
+        moving = getattr(self, '_moving_outline_cache', None)
+        if moving is not None:
+            return moving[2] if moving[:2] == key else None
+        # Glyphs' own selection tool also moves Variable Stroke paths.
+        event = NSApp.currentEvent()
+        if event is None or event.type() != NSEventTypeLeftMouseDragged or \
+                not NSEvent.pressedMouseButtons() & 1:
+            self._native_move_cache = None
+            return None
+        moving = getattr(self, '_native_move_cache', None)
+        if moving is None:
+            font = Glyphs.font
+            source = font.currentTab.activeLayer() if font and font.currentTab else None
+            if source is None:
+                return None
+            moving = self._native_move_cache = (source.parent, source.layerId, {})
+        return moving[2] if moving[:2] == key else None
+
     def stemThicknessOutlineRequest_(self, notification):
         """Give the reporter an expanded copy while keeping the editable centerlines."""
         with PROFILE.section('stem thickness outline request'):
@@ -1977,7 +2011,8 @@ class VariableStrokeLayerProcessor(NSObject):
                     'instance' if instance else 'interpolated brace/bracket'
                     if layer.userData.get(LAYER_STATE_KEY) is not None else 'master',
                     'main' if NSThread.isMainThread() else 'background')
-            expand_layer(layer, state, defaults, blends=instance, merge_fills=True)
+            expand_layer(layer, state, defaults, blends=instance, merge_fills=True,
+                         move_cache=None if instance else self._move_cache_for(layer))
         except Exception:
             print(traceback.format_exc())
         finally:
@@ -2104,7 +2139,7 @@ class VariableStrokeContextMenu(NSObject):
             prefix = '_cap.' if side == 'cap' else '_corner.'
             choices = NSMenu.alloc().initWithTitle_(title)
             current = next((item for item in
-                            (path.attributes.get(STROKE_COMPONENTS_KEY) or ())
+                            stroke_component_specs(path)
                             if int(item['node']) == index and item['side'] == side), {})
             existing = str(current.get('name', ''))
             eligible = stroke_component_targets(path, outlines, index, side, defaults) is not None
@@ -2138,12 +2173,14 @@ class VariableStrokeContextMenu(NSObject):
         layer, path, index, side, spec = sender.representedObject()
         modes = _stroke_component_modes()
         alignment, fit = stroke_component_options(spec, side)
-        panel = Group((0, 0, 270, 114))
+        panel = Group((0, 0, 270, 140))
         panel.snapLabel = TextBox((0, 4, 100, 20), _loc('Alignment', 'スナップ'))
         panel.snap = PopUpButton((105, 0, 160, 24), [label for _, label in modes])
         panel.snap.set(next((i for i, (mode, _) in enumerate(modes)
                              if mode == alignment), 0))
         panel.fit = CheckBox((105, 88, 160, 20), _loc('Fit', 'フィット'), value=fit)
+        panel.smooth = CheckBox((105, 112, 160, 20), _loc('Smooth joins', '滑らかに接続'),
+                                value=flag(spec.get('smooth')))
         scale = spec.get('scale', (100, 100))
         panel.xLabel = TextBox((0, 34, 100, 20), _loc('Horizontal %', '横倍率 %'))
         panel.yLabel = TextBox((0, 63, 100, 20), _loc('Vertical %', '縦倍率 %'))
@@ -2160,7 +2197,8 @@ class VariableStrokeContextMenu(NSObject):
                 if all(math.isfinite(value) and value != 0 for value in values):
                     self._set_stroke_component(layer, path, index, side, spec['name'],
                                                {'scale': values, 'alignment': modes[panel.snap.get()][0],
-                                                'fit': bool(panel.fit.get())})
+                                                'fit': bool(panel.fit.get()),
+                                                'smooth': bool(panel.smooth.get())})
                     return
             except ValueError:
                 pass
@@ -2183,13 +2221,14 @@ class VariableStrokeContextMenu(NSObject):
                 if (not enabled(target) or target.closed != path.closed or
                         [node.type for node in target.nodes] != types):
                     continue
-                specs = [dict(item) for item in
-                         (target.attributes.get(STROKE_COMPONENTS_KEY) or ())
+                specs = [item for item in stroke_component_specs(target)
                          if int(item['node']) != index or
                          (str(item['side']) != side and
                           (not name or 'cap' not in (side, str(item['side']))))]
                 if name:
-                    specs.append(dict(node=index, side=side, name=name, **(settings or {})))
+                    nodes = [node for node in target.nodes if node.type != OFFCURVE]
+                    specs.append(dict(node=index, anchor=stroke_component_anchor(nodes[index]),
+                                      side=side, name=name, **(settings or {})))
                 target.attributes[STROKE_COMPONENTS_KEY] = specs
                 _invalidate(sibling, [target])
         finally:
@@ -2956,22 +2995,25 @@ class VariableStrokeTool(SelectTool):
             row = Group((0, row_index * 24, -0, 24))
             setattr(components, side, row)
             row.label = TextBox((6, 4, 76, 15), label, sizeStyle='small')
-            row.name = PopUpButton((84, 0, 160, 22), [], sizeStyle='small',
+            row.name = PopUpButton((84, 0, 136, 22), [], sizeStyle='small',
                                    callback=lambda sender, side=side:
                                        self._edit_inspector_component(side, 'name', sender))
-            row.snapLabel = TextBox((250, 4, 64, 15), _loc('Snap', 'スナップ'), sizeStyle='small')
-            row.snap = PopUpButton((314, 0, 70, 22), [], sizeStyle='small',
+            row.snapLabel = TextBox((223, 4, 55, 15), _loc('Snap', 'スナップ'), sizeStyle='small')
+            row.snap = PopUpButton((277, 0, 65, 22), [], sizeStyle='small',
                                    callback=lambda sender, side=side:
                                        self._edit_inspector_component(side, 'snap', sender))
-            row.fit = CheckBox((387, 2, 63, 19), _loc('Fit', 'フィット'), sizeStyle='small',
+            row.fit = CheckBox((344, 2, 63, 19), _loc('Fit', 'フィット'), sizeStyle='small',
                                callback=lambda sender, side=side:
                                    self._edit_inspector_component(side, 'fit', sender))
-            row.xLabel = TextBox((453, 4, 30, 15), 'X %', sizeStyle='small')
-            row.x = EditText((481, 0, 39, 20), sizeStyle='small', continuous=False,
+            row.smooth = CheckBox((409, 2, 69, 19), _loc('Smooth', '滑らか'), sizeStyle='small',
+                                  callback=lambda sender, side=side:
+                                      self._edit_inspector_component(side, 'smooth', sender))
+            row.xLabel = TextBox((480, 4, 22, 15), 'X %', sizeStyle='small')
+            row.x = EditText((501, 0, 36, 20), sizeStyle='small', continuous=False,
                              callback=lambda sender, side=side:
                                  self._edit_inspector_component(side, 'x', sender))
-            row.yLabel = TextBox((521, 4, 30, 15), 'Y %', sizeStyle='small')
-            row.y = EditText((549, 0, 45, 20), sizeStyle='small', continuous=False,
+            row.yLabel = TextBox((539, 4, 22, 15), 'Y %', sizeStyle='small')
+            row.y = EditText((560, 0, 35, 20), sizeStyle='small', continuous=False,
                              callback=lambda sender, side=side:
                                  self._edit_inspector_component(side, 'y', sender))
             row.x.getNSTextField().setToolTip_(_loc(
@@ -3178,6 +3220,7 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def deactivate(self):
+        self._layer_processor._end_move_preview()
         self._is_active = False
         self._moving_nodes = False
         self._virtual_adding = False
@@ -3209,6 +3252,7 @@ class VariableStrokeTool(SelectTool):
                 for path in layer.paths:
                     if enabled(path):
                         changed = migrate_path(path) or changed
+                        changed = bind_stroke_component_anchors(path) or changed
                 if changed:
                     _invalidate(layer)
             if not glyph_enabled(glyph) and any(enabled(path) for layer in glyph.layers
@@ -3839,8 +3883,7 @@ class VariableStrokeTool(SelectTool):
         component_specs = ()
         if component_target:
             path, index = component_target
-            component_specs = tuple(dict(spec) for spec in
-                                    (path.attributes.get(STROKE_COMPONENTS_KEY) or ())
+            component_specs = tuple(spec for spec in stroke_component_specs(path)
                                     if int(spec['node']) == index)
         if component_selection != self._component_selection:
             self._component_selection = component_selection
@@ -3975,10 +4018,13 @@ class VariableStrokeTool(SelectTool):
             row.snap.enable(bool(name))
             row.fit.set(fit)
             row.fit.enable(bool(name))
+            smooth = flag(spec.get('smooth'))
+            row.smooth.set(smooth)
+            row.smooth.enable(bool(name))
             for field, value in zip((row.x, row.y), scale):
                 field.set('%g' % float(value))
                 field.enable(bool(name))
-            self._component_rows[side] = (choices, modes, name, alignment, scale, fit)
+            self._component_rows[side] = (choices, modes, name, alignment, scale, fit, smooth)
         panel.note.set(_loc('No component slots on this node.', 'このノードには部品の取り付け先がありません。')
                        if target else _loc('Select one stroke node.', 'ストロークのノードを1つ選択してください。'))
         panel.note.show(not self._component_rows)
@@ -3992,7 +4038,7 @@ class VariableStrokeTool(SelectTool):
         if target is None or (layer, *target) != self._component_selection:
             return
         path, index = target
-        choices, modes, name, alignment, scale, fit = self._component_rows[side]
+        choices, modes, name, alignment, scale, fit, smooth = self._component_rows[side]
         if field == 'name':
             choice = sender.get()
             if not 0 <= choice < len(choices) or choices[choice] == name:
@@ -4007,6 +4053,8 @@ class VariableStrokeTool(SelectTool):
                 alignment = modes[choice][0]
             elif field == 'fit':
                 fit = bool(sender.get())
+            elif field == 'smooth':
+                smooth = bool(sender.get())
             else:
                 axis = 0 if field == 'x' else 1
                 try:
@@ -4020,7 +4068,7 @@ class VariableStrokeTool(SelectTool):
                     return
                 values[axis] = value
             scale = values
-        settings = {'scale': list(scale), 'alignment': alignment, 'fit': fit}
+        settings = {'scale': list(scale), 'alignment': alignment, 'fit': fit, 'smooth': smooth}
         self._menu_callback._set_stroke_component(layer, path, index, side, name, settings)
         self._refresh_ui()
 
@@ -5154,11 +5202,13 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def _draw_handles(self, layer):
+        # Glyphs keeps its nodes and the prepared outline visible during a move.
+        # Extra stroke handles are only useful again once the mouse is released.
+        if self._moving_nodes:
+            return
         scale = self._scale()
         radius = 4.0 / scale
         small = 3.0 / scale
-        if self._moving_nodes and 'nohandles' in getattr(self, '_experiment', ()):
-            return
         defaults, strokes = self._strokes(layer)
         if not strokes:
             return
@@ -5485,21 +5535,16 @@ class VariableStrokeTool(SelectTool):
         node.selected = True
 
     def mouseDown_(self, event):
+        self._layer_processor._end_move_preview()
         self._moving_nodes = False  # in case a drag ended outside this tool
         try:
             PROFILE.enabled = bool(Glyphs.defaults[PROFILE_KEY])
         except Exception:
             PROFILE.enabled = False
-        self._experiment = ()
         if PROFILE.enabled:
             PROFILE.reset()
             self._last_drag_event = None
             self._drag_handled = self._handles_drawn = None
-            try:
-                self._experiment = tuple(part.strip() for part in
-                                         str(Glyphs.defaults[EXPERIMENT_KEY] or '').split(','))
-            except Exception:
-                pass
         layer = self._layer()
         if layer is not None:
             loc = self.editViewController().graphicView().getActiveLocation_(event)
@@ -5870,7 +5915,9 @@ class VariableStrokeTool(SelectTool):
             self._handles_drawn = None
         if self._drag is None:
             # Moving nodes changes nothing the panel shows; skip its updates.
-            self._moving_nodes = True
+            if not self._moving_nodes:
+                self._layer_processor._begin_move_preview(self._layer())
+                self._moving_nodes = True
             with PROFILE.section('Glyphs moves the nodes (super)'):
                 objc.super(VariableStrokeTool, self).mouseDragged_(event)
             # No full view redraw here: Glyphs redraws what the move changes, and
@@ -6094,6 +6141,7 @@ class VariableStrokeTool(SelectTool):
             self._refresh_ui()
             self._redraw()
             return
+        self._layer_processor._end_move_preview()
         objc.super(VariableStrokeTool, self).mouseUp_(event)
         if self._moving_nodes:
             self._moving_nodes = False

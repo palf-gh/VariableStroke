@@ -138,6 +138,147 @@ class BridgeTests(unittest.TestCase):
             apply.assert_called_once()
         self.assertAlmostEqual(bridge._ink_area([bridge.node_contour(outline)]), before)
 
+    def test_canonical_outline_fits_thickness_once(self):
+        from unittest.mock import patch
+
+        path = Path([Node(240, 300), Node(40, 300), Node(40, 240, 'offcurve'),
+                     Node(180, 240, 'offcurve'), Node(180, 160, 'curve')])
+        Layer([path])
+        self.assertGreater(bridge._path_area(path), 0)
+        with patch.object(bridge, 'settle_ribbon', wraps=bridge.settle_ribbon) as fit:
+            self.assertTrue(bridge.curves_for_path(path, bridge.StrokeDefaults(23, 17)))
+            fit.assert_called_once()
+
+    def test_moving_outline_reuses_decorated_paths_until_shape_changes(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        defaults = bridge.StrokeDefaults(20, 20)
+        cache = {}
+        attachments_applied = []
+
+        def transform(path, matrix):
+            for node in path.nodes:
+                node.position.x += matrix[4]
+                node.position.y += matrix[5]
+
+        def decorate(layer, attachments):
+            for _, outline, node, _ in attachments:
+                node.position.x -= 10
+                attachments_applied.append(outline)
+
+        def expand(dx, endpoint=100, scale=(100, 100)):
+            source = Path([Node(dx, 0), Node(dx + endpoint, 0)])
+            source.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+                {'node': 0, 'side': 'cap', 'name': '_cap.test', 'scale': scale}]
+            layer = Layer([source])
+            bridge.expand_layer(layer, True, defaults, move_cache=cache)
+            return [(node.position.x, node.position.y) for node in layer.paths[0].nodes]
+
+        with patch.object(Path, 'copy', deepcopy, create=True), \
+                patch.object(Path, 'applyTransform', transform, create=True), \
+                patch.object(bridge, '_apply_stroke_components', side_effect=decorate):
+            original = expand(0)
+            self.assertEqual(expand(25), [(x + 25, y) for x, y in original])
+            self.assertEqual(len(attachments_applied), 1)
+            expand(40, endpoint=120)
+            expand(50, endpoint=120, scale=(110, 100))
+            self.assertEqual(len(attachments_applied), 3)
+
+    def test_component_anchor_follows_node_after_insertion_and_deletion(self):
+        original = Node(50, 20)
+        path = Path([Node(0, 0), original, Node(100, 0)])
+        path.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+            {'node': 1, 'side': 'right', 'name': '_corner.test'}]
+        self.assertTrue(bridge.bind_stroke_component_anchors(path))
+        self.assertFalse(bridge.bind_stroke_component_anchors(path))
+        path.nodes.insert(1, Node(25, 10))
+        self.assertEqual(bridge.stroke_component_specs(path)[0]['node'], 2)
+        path.nodes.remove(original)
+        self.assertEqual(bridge.stroke_component_specs(path), [])
+        path.nodes.insert(2, original)  # an undo restores the same attachment
+        self.assertEqual(bridge.stroke_component_specs(path)[0]['node'], 2)
+
+    def test_component_smoothing_rotates_only_the_splice_handle(self):
+        class PositionNode(Node):
+            @property
+            def position(self):
+                return self._position
+
+            @position.setter
+            def position(self, value):
+                self._position = (types.SimpleNamespace(x=value[0], y=value[1])
+                                  if isinstance(value, tuple) else value)
+
+        old_start = PositionNode(0, 0)
+        old_end = PositionNode(130, 20)
+        splice = PositionNode(60, 0, fake.CURVE)
+        handle = PositionNode(45, 7, fake.OFFCURVE)
+        part_handle = PositionNode(75, 0, fake.OFFCURVE)
+        part_end = PositionNode(100, 15, fake.CURVE)
+        nodes = [old_start, PositionNode(20, 0, fake.OFFCURVE), handle, splice,
+                 part_handle, PositionNode(90, 10, fake.OFFCURVE), part_end, old_end]
+        outline = Path(nodes, closed=True)
+        before = [bridge.xy(node) for node in nodes]
+        bridge._smooth_component_connections(outline, {old_start, old_end})
+        self.assertEqual(outline.nodes, nodes)
+        self.assertEqual(bridge.xy(handle)[1], 0)
+        self.assertAlmostEqual(math.dist(bridge.xy(handle), bridge.xy(splice)),
+                               math.dist(before[2], before[3]))
+        self.assertEqual(bridge.xy(part_handle), before[4])
+        self.assertEqual(bridge.xy(splice), before[3])
+
+        reaches = []
+        for width in (6, 36):
+            handle.position = before[2]
+            nib = (width, width, 0, 0)
+            segments = [('line', ((0, 0), (60, 0)), nib, nib)]
+            bridge._smooth_component_connections(outline, {old_start, old_end}, segments)
+            reaches.append(math.dist(bridge.xy(handle), bridge.xy(splice)))
+            self.assertEqual(bridge.xy(handle)[1], 0)
+        self.assertLess(reaches[0], reaches[1])
+
+    def test_component_splice_uses_tapered_width_in_the_stroke_direction(self):
+        start, end = (80, 10, 0, 0), (120, 50, 0, 0)
+        horizontal = [('line', ((0, 0), (100, 0)), start, end)]
+        vertical = [('line', ((0, 0), (0, 100)), start, end)]
+        self.assertAlmostEqual(bridge._splice_width((25, 4), horizontal), 20)
+        self.assertAlmostEqual(bridge._splice_width((4, 25), vertical), 90)
+        self.assertAlmostEqual(bridge._splice_width((75, 4), horizontal), 40)
+
+    def test_component_splice_reduces_curvature_step_and_keeps_far_tangent(self):
+        center, near, far, end = (0, 0), (60, 80), (90, 20), (140, 80)
+        tangent = (1, 0)
+        reach, width = 15, 30
+        reference = ((-25, 0), (-50, -8))
+        near_after, far_after = bridge._splice_controls(
+            center, near, far, end, tangent, reach, width, reference)
+        target = -8 / 25**2
+        before = abs(far[1] / reach**2 - target)
+        after = abs(far_after[1] / near_after[0]**2 - target)
+        self.assertLess(after, before)
+        self.assertEqual(near_after[1], 0)
+        a, b = bridge.sub(far, end), bridge.sub(far_after, end)
+        self.assertAlmostEqual(a[0] * b[1] - a[1] * b[0], 0)
+
+    def test_component_splice_follows_the_original_stroke_edge(self):
+        center, near, far, end = (0, 0), (20, 50), (90, 65), (120, 0)
+        original = ('line', (end, center))
+        result = bridge._splice_controls(
+            center, near, far, end, (1, 0), 10, 30, None, original)
+        self.assertLess(result[1][0], end[0])
+        self.assertEqual(result[0][1], 0)
+        self.assertEqual(result[1][1], 0)
+
+    def test_splice_width_error_detects_a_bulge_between_matched_endpoints(self):
+        sections = tuple(((x, 0), (1, 0), (0, 1), 1) for x in (25, 50, 75))
+        straight = ((0, 0), (25, 0), (75, 0), (100, 0))
+        bulged = ((0, 0), (25, 15), (75, 15), (100, 0))
+        self.assertEqual(bridge._splice_width_error(straight, sections, 20), 0)
+        self.assertGreater(bridge._splice_width_error(bulged, sections, 20), 0.25)
+        self.assertGreater(bridge._splice_width_error(bulged, sections, 10),
+                           bridge._splice_width_error(bulged, sections, 20))
+
     def test_stroke_component_fit_is_independent_of_alignment(self):
         self.assertEqual(bridge.stroke_component_options({}, 'cap'), (2, True))
         self.assertEqual(bridge.stroke_component_options({'alignment': 10}, 'cap'), (2, True))
@@ -2060,6 +2201,21 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(ink((75, 60)))  # component extends the stroke into the counter
         self.assertFalse(ink((50, 80)))  # rest of the counter
         self.assertFalse(ink((140, 60)))
+
+    def test_conversion_matches_fill_direction(self):
+        for reverse in (False, True):
+            points = [(0, 0), (120, 0), (120, 120), (0, 120)]
+            if reverse:
+                points.reverse()
+            fill = Path([Node(x, y) for x, y in points], closed=True)
+            fill.attributes = {bridge.PLAIN_FILL_KEY: True}
+            stroke = Path([Node(20, 60), Node(100, 60)])
+            layer = Layer([fill, stroke])
+            self.assertEqual(bridge.convert_layer(layer), 1)
+            outline = next(path for path in layer.paths if path is not fill)
+            fill_area = bridge._ink_area([bridge.node_contour(fill)])
+            stroke_area = bridge._ink_area([bridge.node_contour(outline)])
+            self.assertGreater(fill_area * stroke_area, 0)
 
     def test_preview_keeps_individual_stroke_contours_when_fills_are_present(self):
         from outline_union import _pathops

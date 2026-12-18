@@ -10,11 +10,12 @@ import uuid
 from GlyphsApp import GSPath, GSNode, LINE, CURVE, OFFCURVE
 from variable_stroke_core import (outline_curves, joined_outline, contour_crossings,
                                   crossing_loops, ellipse_nib_edges, sub, add, mul,
-                                  _area, _flat_piece, _reverse, _piece_tangent,
+                                  _area, _flat_piece, _reverse, _piece_tangent, _piece_point,
                                   move_outline_vertices, shear_outline_vertices, settle_ribbon,
                                   aim_cap_handles, limit_cap_handles, offset_cap_handles,
                                   cap_side_handle, length,
-                                  cubic_derivative,
+                                  cubic, cubic_derivative, nib_edges, _Modulation, _ribbon_hit,
+                                  _RIBBON_SAMPLE_STEPS,
                                   outline_direction_at_vertex, DEFAULT_CAP_CURVE)
 import width_profile
 
@@ -145,6 +146,7 @@ LEGACY_HAIRLINE_KEY = 'com.codex.VariableStroke.hairline'
 
 # Path attributes that define the stroke (copied onto interpolated layers).
 STROKE_COMPONENTS_KEY = 'com.codex.VariableStroke.components'
+STROKE_COMPONENT_ANCHOR_KEY = 'com.codex.VariableStroke.componentAnchor'
 _STROKE_ATTRIBUTES = (STROKE_COMPONENTS_KEY, PATH_KEY, PLAIN_FILL_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
                       CAP_END_ANGLE_KEY, CAP_START_CURVE_KEY, CAP_END_CURVE_KEY,
                       CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY, PROFILE_KEY,
@@ -3257,6 +3259,7 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
         # it reversed) is built from its clockwise walk instead, which is the
         # mirror of the stroke it was copied from. Handles and reports stay on
         # this path's own nodes.
+        aligned = None
         if _path_area(path, items) > 0 and not getattr(path, '_from_reverse', False):
             turned = _reversed_stroke(path)
             if turned is not None:
@@ -3264,7 +3267,9 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                 aligned = _aligned_curves(contours, other[0])
                 if aligned is not None:
                     contours = aligned
-        if not independent:
+        # The canonical walk has already fitted its thickness. Fitting the
+        # aligned result again makes the same bend run through the search twice.
+        if not independent and aligned is None:
             # Nodes whose outline corners or cap controls were placed by hand
             # keep that placement. An inflected cubic with none of them is
             # brought back onto the nib (see settle_ribbon).
@@ -3282,7 +3287,8 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
             sheared = {index for index, shear in enumerate(source_shears) if shear}
             skip = {expanded for expanded, original in enumerate(node_map)
                     if original in placed or original in sheared}
-            contours = settle_ribbon(contours, segments, edges, closed, skip)
+            with PROFILE.section('  fit stroke thickness'):
+                contours = settle_ribbon(contours, segments, edges, closed, skip)
         crossings = contour_crossings(contours, holes_only=False) if look else ()
         layout = tuple(((first[0], first[1]), (second[0], second[1]))
                        for _, first, second, _ in crossings)
@@ -3504,6 +3510,7 @@ def normalize_layer(layer, state):
                 path.attributes[key] = 'flat'
                 changed = True
         changed = migrate_path(path) or changed
+        changed = bind_stroke_component_anchors(path) or changed
     if state:
         # Corners can arrive by paste; make sure the glyph is known to use them.
         paths = list(layer.paths)
@@ -3538,13 +3545,57 @@ def cleanup_legacy_layer(layer):
     return changed
 
 
-def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=False):
+class _MovingOutlines:
+    """Share expanded paths between frames of the same drag gesture."""
+
+    def __init__(self, cache):
+        self.cache = cache
+        self.pending = {}
+        self.reused = set()
+
+    def copy_at(self, index, path, items, defaults):
+        # These paths can depend on sibling geometry or persistent layer data.
+        if crossing_spec(path) is not None or path.attributes.get(VIRTUAL_KEY):
+            return None
+        origin = items[0][2]
+        relative_items = [(node, kind, tuple(round(value - base, 9)
+                                            for value, base in zip(position, origin)), data)
+                          for node, kind, position, data in items]
+        key = _outline_fingerprint(path, _resolve(defaults, path), relative_items)
+        if key is None:
+            return None
+        entry = self.cache.get(index)
+        if entry is None or entry[0] != key:
+            self.pending[id(path)] = (index, key, origin)
+            return None
+        _, old_origin, outlines = entry
+        dx, dy = sub(origin, old_origin)
+        copies = [outline.copy() for outline in outlines]
+        for outline in copies:
+            if not is_outline(outline):
+                outline.attributes[OUTLINE_KEY] = True
+            if dx or dy:
+                outline.applyTransform((1, 0, 0, 1, dx, dy))
+        self.reused.add(id(path))
+        return copies
+
+    def remember(self, plan):
+        for path, outlines in plan:
+            entry = self.pending.get(id(path))
+            if entry is not None:
+                index, key, origin = entry
+                self.cache[index] = key, origin, [outline.copy() for outline in outlines]
+
+
+def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=False, moving=None):
     if defaults is None:
         defaults = layer_defaults(layer)
     if glyph_on is False:
         return []
     plan = []
-    for path in [shape for shape in list(layer.shapes) if isinstance(shape, GSPath)]:
+    for index, path in enumerate(list(layer.shapes)):
+        if not isinstance(path, GSPath):
+            continue
         if generated(path) or is_outline(path) or plain_fill(path) or \
                 not (glyph_on or enabled(path)):
             continue
@@ -3552,6 +3603,11 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
             items = path_nodes(path)  # read once for the check and the outline
         if not items or not _valid_structure(path, [item[1] for item in items]):
             continue
+        if moving is not None:
+            copies = moving.copy_at(index, path, items, defaults)
+            if copies is not None:
+                plan.append((path, copies))
+                continue
         if blends and not path.attributes.get(STROKE_COMPONENTS_KEY):
             with PROFILE.section('look up blended outline'):
                 contours = _blended_outline(path, items, defaults)
@@ -3564,6 +3620,15 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
             plan.append((path, _outline_paths(path, defaults, items, upright)))
         except ValueError:
             continue
+    if upright:
+        # Match the dominant existing fill's outer contour, including fonts
+        # whose paths use the opposite convention to Glyphs' default.
+        areas = [_ink_area([node_contour(path)]) for path in layer.paths
+                 if plain_fill(path) and path.closed]
+        if areas and max(areas, key=abs) > 0:
+            for _, outlines in plan:
+                for outline in outlines:
+                    outline.reverse()
     return plan
 
 
@@ -3605,12 +3670,62 @@ def stroke_component_targets(path, outlines, index, side, defaults=None):
     return None
 
 
-def _component_attachments(path, outlines, defaults=None):
-    specs = path.attributes.get(STROKE_COMPONENTS_KEY)
-    if not specs:
+def stroke_component_specs(path):
+    """Resolve saved component anchors to the current on-curve indices."""
+    raw = path.attributes.get(STROKE_COMPONENTS_KEY) or ()
+    if not raw:
         return []
-    attachments = []
+    specs = [dict(spec) for spec in raw]
+    if not any(spec.get('anchor') for spec in specs):
+        return specs
+    indices = {}
+    for index, node in enumerate(node for node in path.nodes if node.type != OFFCURVE):
+        anchor = node.userData.get(STROKE_COMPONENT_ANCHOR_KEY)
+        if anchor:
+            anchor = str(anchor)
+            indices[anchor] = index if anchor not in indices else None
+    resolved = []
     for spec in specs:
+        anchor = spec.get('anchor')
+        if anchor:
+            index = indices.get(str(anchor))
+            if index is None:
+                continue  # deleted or ambiguous; never jump to a different node
+            spec['node'] = index
+        resolved.append(spec)
+    return resolved
+
+
+def stroke_component_anchor(node):
+    anchor = node.userData.get(STROKE_COMPONENT_ANCHOR_KEY)
+    if not anchor:
+        anchor = uuid.uuid4().hex[:16]
+        node.userData[STROKE_COMPONENT_ANCHOR_KEY] = anchor
+    return str(anchor)
+
+
+def bind_stroke_component_anchors(path):
+    """Migrate index-only entries on the editable layer before nodes move."""
+    raw = path.attributes.get(STROKE_COMPONENTS_KEY) or ()
+    if not raw or all(spec.get('anchor') for spec in raw):
+        return False
+    nodes = [node for node in path.nodes if node.type != OFFCURVE]
+    specs = [dict(spec) for spec in raw]
+    legacy = [(spec, int(spec['node'])) for spec in specs if not spec.get('anchor')]
+    legacy = [(spec, index) for spec, index in legacy if 0 <= index < len(nodes)]
+    if not legacy:
+        return False
+    with _without_undo(_layer_of(path)):
+        for spec, index in legacy:
+            spec['anchor'] = stroke_component_anchor(nodes[index])
+        path.attributes[STROKE_COMPONENTS_KEY] = specs
+    return True
+
+
+def _component_attachments(path, outlines, defaults=None):
+    attachments = []
+    segments = None
+    for spec in stroke_component_specs(path):
         index, side, name = int(spec['node']), str(spec['side']), str(spec['name'])
         if side not in ('left', 'right', 'cap'):
             continue
@@ -3618,6 +3733,14 @@ def _component_attachments(path, outlines, defaults=None):
         if target is None:
             print('Variable Stroke: cannot attach %s at node %d (%s)' % (name, index + 1, side))
             continue
+        if flag(spec.get('smooth')):
+            if segments is None:
+                segments, _ = apply_profile(segments_for_path(path, defaults), [],
+                                            path_profile(path), bool(path.closed))
+            adjacent = (index - 1, index)
+            spec['_splice_segments'] = tuple(
+                segments[k % len(segments)] for k in adjacent
+                if segments and (path.closed or 0 <= k < len(segments)))
         attachments.append((spec, *target))
     return attachments
 
@@ -3650,6 +3773,276 @@ def _apply_stroke_components(layer, attachments):
                 outline.reverse()
 
 
+def _splice_width(center, segments):
+    """Width across the adjacent centerline nearest the component splice."""
+    best = None
+    for segment in segments:
+        kind, points, start, end = segment[:4]
+        if kind == 'line':
+            tangent = sub(points[1], points[0])
+            offset = sub(center, points[0])
+            distance_squared = tangent[0] ** 2 + tangent[1] ** 2
+            t = min(1.0, max(0.0, (offset[0] * tangent[0] + offset[1] * tangent[1]) /
+                             distance_squared)) if distance_squared > 1e-12 else 0.0
+            point = add(points[0], mul(tangent, t))
+        else:
+            # Search the nearby segment, then refine around its nearest sample.
+            def distance(t):
+                return length(sub(cubic(*points, t), center))
+
+            t = min((k / 16 for k in range(17)), key=distance)
+            lo, hi = max(0.0, t - 1 / 16), min(1.0, t + 1 / 16)
+            for _ in range(8):
+                a, z = (2 * lo + hi) / 3, (lo + 2 * hi) / 3
+                if distance(a) < distance(z):
+                    hi = z
+                else:
+                    lo = a
+            t = min((t, (lo + hi) / 2), key=distance)
+            point = cubic(*points, t)
+            tangent = cubic_derivative(*points, t)
+        if length(tangent) < 1e-6:
+            tangent = sub(points[-1], points[0])
+        span = length(sub(point, center))
+        if best is None or span < best[0]:
+            rotation = start[3] + ((end[3] - start[3] + 90) % 180 - 90) * t
+            width, height, offset = (a + (z - a) * t for a, z in zip(start[:3], end[:3]))
+            factor = _Modulation(kind, points, segment[4]).factor(t) if len(segment) > 4 else 1.0
+            nib = (width * factor, height * factor, offset, rotation)
+            left, right = nib_edges(point, tangent, nib)
+            best = span, length(sub(left, right))
+    return best[1] if best is not None else None
+
+
+def _stroke_edges_before_component(nodes):
+    """Original outline pieces pointing away from each surviving on-curve node."""
+    on_curve = [i for i, node in enumerate(nodes) if node.type != OFFCURVE]
+    edges = {}
+    for start, end in zip(on_curve, on_curve[1:] + on_curve[:1]):
+        stop = end if start < end else end + len(nodes)
+        points = tuple(xy(nodes[i % len(nodes)]) for i in range(start, stop + 1))
+        if len(points) in (2, 4):
+            kind = 'cubic' if len(points) == 4 else 'line'
+            edges[(nodes[start], 1)] = kind, points
+            edges[(nodes[end], -1)] = kind, points[::-1]
+    return edges
+
+
+def _stroke_splice_parameter(stroke_edge, center):
+    """Find the point of the original edge nearest the new join."""
+    def distance(t):
+        return length(sub(_piece_point(stroke_edge, t), center))
+
+    closest = min((i / 32 for i in range(33)), key=distance)
+    lo, hi = max(0.0, closest - 1 / 32), min(1.0, closest + 1 / 32)
+    for _ in range(8):
+        a, z = (2 * lo + hi) / 3, (lo + 2 * hi) / 3
+        if distance(a) < distance(z):
+            hi = z
+        else:
+            lo = a
+    return min((closest, (lo + hi) / 2), key=distance)
+
+
+def _stroke_splice_samples(stroke_edge, center, closest=None):
+    if closest is None:
+        closest = _stroke_splice_parameter(stroke_edge, center)
+    return tuple((t, _piece_point(stroke_edge, closest * (1 - t)), t * t)
+                 for t in (0.25, 0.5, 0.75, 0.875))
+
+
+def _splice_width_error(points, sections, width):
+    """Measure sideways drift from the undecorated edge, including its peak."""
+    samples = [None] * (_RIBBON_SAMPLE_STEPS + 1)
+    total = peak = 0.0
+    for point, tangent, normal, weight in sections:
+        distance = _ribbon_hit(points, point, tangent, normal, samples)
+        if distance is None:
+            return math.inf
+        relative = abs(distance) * weight / width
+        total += relative * relative
+        peak = max(peak, relative)
+    return peak * peak + total / len(sections)
+
+
+def _splice_controls(center, near, far, end, tangent, reach, width, reference,
+                     stroke_edge=None):
+    """Reduce the curvature step while keeping the far endpoint's tangent."""
+    far_vector = sub(far, end)
+    far_length = length(far_vector)
+    chord_length = length(sub(end, center))
+    if width is None or width < 1e-6 or far_length < 1e-6 or reach < 1e-6:
+        return add(center, mul(tangent, reach)), far
+
+    cross = lambda a, b: a[0] * b[1] - a[1] * b[0]
+    target = 0.0
+    if reference is not None:
+        ref_near, ref_far = reference
+        ref_length = length(sub(ref_near, center))
+        if ref_length < 1e-6:
+            return add(center, mul(tangent, reach)), far
+        # Both curves are read away from the join, so their curvature signs
+        # must be opposite when they continue in the same contour direction.
+        target = cross(tangent, sub(ref_far, center)) / (ref_length * ref_length)
+
+    ray = mul(far_vector, 1 / far_length)
+    arm = cross(tangent, ray)
+    endpoint_arm = cross(tangent, sub(end, center))
+    lo = max(far_length * 0.5, far_length - width)
+    hi = min(far_length * 1.5, far_length + width)
+    near_limit = min(0.75 * chord_length, max(reach, length(sub(near, center))))
+    sections = ()
+    if stroke_edge is not None:
+        # The original stroke determines the tangent at the far end. Near the
+        # component, the samples have less weight to allow the two edges to meet.
+        direction = sub(stroke_edge[1][1], stroke_edge[1][0])
+        if length(direction) > 1e-6:
+            ray = mul(direction, 1 / length(direction))
+            arm = cross(tangent, ray)
+        closest = _stroke_splice_parameter(stroke_edge, center)
+        samples = _stroke_splice_samples(stroke_edge, center, closest)
+        probes = []
+        for i in range(1, 9):
+            t = i / 10
+            u = closest * (1 - t)
+            axis = _piece_tangent(stroke_edge, u)
+            magnitude = length(axis)
+            if magnitude > 1e-6:
+                axis = mul(axis, 1 / magnitude)
+                # Leave a little room to join at the component itself.
+                probes.append((_piece_point(stroke_edge, u), axis, (-axis[1], axis[0]),
+                               min(1.0, 4 * t)))
+        sections = tuple(probes)
+    else:
+        samples = tuple((t, cubic(center, near, far, end, t), 1.0)
+                        for t in (0.25, 0.5, 0.75))
+    baseline_step = abs((cross(tangent, sub(far, center)) / (reach * reach) - target) * width)
+
+    def edge_error(near_handle, far_handle):
+        return sum(weight * length(sub(cubic(center, near_handle, far_handle, end, t), old)) ** 2
+                   for t, old, weight in samples) / (len(samples) * width * width)
+
+    if sections:
+        near_minimum = reach * 0.5
+        candidates = (reach,) + tuple(near_minimum + (near_limit - near_minimum) * i / 12
+                                      for i in range(13))
+        lo = max(far_length * 0.25, far_length - 1.5 * width)
+        hi = min(far_length * 1.75, far_length + 1.5 * width)
+    else:
+        candidates = (reach,) if near_limit <= reach + 1e-6 else tuple(
+            reach + (near_limit - reach) * i / 8 for i in range(9))
+    best = None
+    for candidate in candidates:
+        near_handle = add(center, mul(tangent, candidate))
+        reaches = [far_length]
+        if stroke_edge is not None:
+            # Fit the far handle along the original edge's tangent ray.
+            numerator = denominator = 0.0
+            for t, old, weight in samples:
+                influence = 3 * (1 - t) * t * t
+                residual = sub(old, cubic(center, near_handle, end, end, t))
+                numerator += weight * influence * (residual[0] * ray[0] + residual[1] * ray[1])
+                denominator += weight * influence * influence
+            reaches.append(min(hi, max(lo, numerator / denominator)))
+        if abs(arm) > 1e-6:
+            ideal = (target * candidate * candidate - endpoint_arm) / arm
+            corrected = min(hi, max(lo, ideal))
+            reaches.extend(((far_length + corrected) * 0.5, corrected))
+        for far_reach in reaches:
+            far_handle = add(end, mul(ray, far_reach))
+            curvature = cross(tangent, sub(far_handle, center)) / (candidate * candidate)
+            step = (curvature - target) * width
+            if stroke_edge is None and abs(step) > baseline_step + 1e-9:
+                continue
+            deviation = edge_error(near_handle, far_handle)
+            if sections:
+                width_error = _splice_width_error((center, near_handle, far_handle, end), sections, width)
+                score = 8 * width_error + 0.25 * step * step + deviation
+            else:
+                score = step * step + deviation * (8 if stroke_edge is not None else 1)
+            if best is None or score < best[0]:
+                best = (score, near_handle, far_handle)
+    result = best[1:] if best is not None else (add(center, mul(tangent, reach)), far)
+    if stroke_edge is not None:
+        baseline = _splice_controls(center, near, far, end, tangent, reach, width, reference)
+        if sections:
+            baseline_error = _splice_width_error((center, *baseline, end), sections, width)
+            candidate_error = _splice_width_error((center, *result, end), sections, width)
+            if not math.isfinite(candidate_error) or baseline_error < candidate_error:
+                return baseline
+        elif edge_error(*baseline) < edge_error(*result):
+            return baseline
+    return result
+
+
+def _set_splice_handle(outline, handle, position):
+    if hasattr(handle, 'setPositionFast_round_'):
+        handle.setPositionFast_round_(position, 0.0)
+        outline.elementDidChange_(handle)
+    else:
+        handle.position = position
+
+
+def _smooth_component_connections(outline, original_nodes, segments=(), stroke_edges=None):
+    """Align tangents at the two splices without changing the node topology."""
+    nodes = list(outline.nodes)
+    on_curve = [i for i, node in enumerate(nodes) if node.type != OFFCURVE]
+    for ordinal, index in enumerate(on_curve):
+        node = nodes[index]
+        if node in original_nodes:
+            continue
+        previous = nodes[on_curve[ordinal - 1]]
+        following = nodes[on_curve[(ordinal + 1) % len(on_curve)]]
+        if (previous in original_nodes) == (following in original_nodes):
+            continue
+        direction = -1 if previous in original_nodes else 1
+        stroke_neighbor, part_neighbor = (previous, following) if direction < 0 else (following, previous)
+        stroke_handle = nodes[(index + direction) % len(nodes)]
+        part_handle = nodes[(index - direction) % len(nodes)]
+        if stroke_handle.type == OFFCURVE:
+            handle, neighbor = stroke_handle, stroke_neighbor
+            reference = part_handle if part_handle.type == OFFCURVE else part_neighbor
+            far = nodes[(index + 2 * direction) % len(nodes)]
+            ref_far = nodes[(index - 2 * direction) % len(nodes)]
+            stroke_edge = (stroke_edges or {}).get((stroke_neighbor, -direction))
+        elif part_handle.type == OFFCURVE:
+            handle, neighbor, reference = part_handle, part_neighbor, stroke_neighbor
+            far = nodes[(index - 2 * direction) % len(nodes)]
+            ref_far = stroke_neighbor
+            stroke_edge = None
+        else:
+            continue  # a straight-to-straight splice has no handle to align
+        center = xy(node)
+        tangent = sub(center, xy(reference))
+        chord = sub(xy(neighbor), center)
+        tangent_length = length(tangent)
+        if tangent_length < 1e-6 or tangent[0] * chord[0] + tangent[1] * chord[1] <= 0:
+            continue  # a backwards handle could create a loop
+        old_direction = sub(xy(handle), center)
+        old_length = length(old_direction)
+        reach = min(old_length, 0.75 * length(chord))
+        width = _splice_width(center, segments) if segments else None
+        if width is not None and old_length > 1e-6:
+            # Scale the turn to the local width. Nearly aligned handles can
+            # keep their reach, while a large correction stays close to the join.
+            turn = length(sub(mul(tangent, 1 / tangent_length),
+                              mul(old_direction, 1 / old_length)))
+            if turn > 1e-6:
+                reach = min(reach, width / (3 * turn))
+        direction = mul(tangent, 1 / tangent_length)
+        if far.type == OFFCURVE:
+            other = ((xy(reference), xy(ref_far)) if reference.type == OFFCURVE and
+                     ref_far.type == OFFCURVE else None)
+            position, far_position = _splice_controls(
+                center, xy(handle), xy(far), xy(neighbor), direction, reach, width, other,
+                stroke_edge)
+            if length(sub(xy(far), far_position)) > 1e-6:
+                _set_splice_handle(outline, far, far_position)
+        else:
+            position = add(center, mul(direction, reach))
+        _set_splice_handle(outline, handle, position)
+
+
 def _decompose_stroke_component(layer, spec, outline, first, second):
     from GlyphsApp import GSHint, CORNER, CAP
     name = str(spec['name'])
@@ -3672,17 +4065,24 @@ def _decompose_stroke_component(layer, spec, outline, first, second):
     x, y = (float(value) / 100 for value in spec.get('scale', (100, 100)))
     # Both corner slots use the same horizontal convention in the inspector.
     hint.scale = (-x, y) if second is None else (x, y)
+    smooth = flag(spec.get('smooth'))
+    original_nodes = list(outline.nodes) if smooth else ()
+    stroke_edges = _stroke_edges_before_component(original_nodes) if smooth else None
     layer.hints.append(hint)
     try:
-        if not outline.decomposeCorner_(hint):
+        if outline.decomposeCorner_(hint):
+            if smooth:
+                _smooth_component_connections(outline, set(original_nodes),
+                                              spec.get('_splice_segments', ()), stroke_edges)
+        else:
             print('Variable Stroke: could not apply %s' % name)
     finally:
         if hint in layer.hints:
             layer.hints.remove(hint)
 
 
-def _apply_plan(layer, plan, defaults=None):
-    attachments = [attachment for path, outlines in plan
+def _apply_plan(layer, plan, defaults=None, reused=()):
+    attachments = [attachment for path, outlines in plan if id(path) not in reused
                    for attachment in _component_attachments(path, outlines, defaults)]
     # Keep native hints attached to untouched paths even if their shape index changes.
     bindings = []
@@ -3702,8 +4102,24 @@ def _apply_plan(layer, plan, defaults=None):
     return len(plan)
 
 
+def _install_preview_outlines(layer, plan, defaults, upright, reused):
+    # Decompose in font contour order, then restore the preview winding.
+    flipped = []
+    try:
+        for path, outlines in plan:
+            if id(path) not in reused and path.attributes.get(STROKE_COMPONENTS_KEY) and \
+                    _ink_area(node_contour(outline) for outline in outlines) > 0:
+                for outline in outlines:
+                    outline.reverse()
+                    flipped.append(outline)
+        return _apply_plan(layer, plan, defaults, reused)
+    finally:
+        for outline in flipped:
+            outline.reverse()
+
+
 def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=False,
-                 merge_fills=False):
+                 merge_fills=False, move_cache=None):
     """Replace every centerline in `layer` by its Bézier outline.
 
     Glyphs calls this on the throwaway copy it prepares for preview, inactive
@@ -3724,22 +4140,19 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
     `upright`: turn the outlines as fonts expect (conversion, export); the
     preview keeps them as built (see generated_paths).
     """
-    plan = _expansion_plan(layer, glyph_on, defaults, blends, upright)
-    # Glyphs attaches components in contour order. Use the same order as
-    # export for decomposition, then restore the preview winding.
-    flipped = []
-    try:
-        if not upright:
-            for path, outlines in plan:
-                if path.attributes.get(STROKE_COMPONENTS_KEY) and \
-                        _ink_area(node_contour(outline) for outline in outlines) > 0:
-                    for outline in outlines:
-                        outline.reverse()
-                        flipped.append(outline)
-        count = _apply_plan(layer, plan, defaults)
-    finally:
-        for outline in flipped:
-            outline.reverse()
+    moving = _MovingOutlines(move_cache) if move_cache is not None and not (upright or blends) else None
+    reused = moving.reused if moving is not None else ()
+    with PROFILE.section('prepare stroke outlines'):
+        plan = _expansion_plan(layer, glyph_on, defaults, blends, upright, moving)
+    expected_shapes = None
+    if moving is not None and moving.pending:
+        expected_shapes = len(layer.shapes) - len(plan) + sum(len(paths) for _, paths in plan)
+    with PROFILE.section('install outlines and attach components'):
+        count = _install_preview_outlines(layer, plan, defaults, upright, reused)
+    if expected_shapes is not None and len(layer.shapes) == expected_shapes:
+        # Native decomposition may append shapes outside the per-stroke list.
+        # Cache only complete replacements and do it before fill clipping.
+        moving.remember(plan)
     if merge_fills and not upright and plan:
         fills = [path for path in layer.paths if plain_fill(path) and path.closed]
         if fills:
@@ -3751,7 +4164,8 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
                 if getattr(hint, 'isCorner', False) and owner in fills:
                     owner.decomposeCorner_(hint)
             from outline_union import union_preview_fills
-            union_preview_fills(layer, plan, applied=True)
+            with PROFILE.section('clip overlapping preview fills'):
+                union_preview_fills(layer, plan, applied=True)
     return count
 
 
@@ -4172,12 +4586,19 @@ def _source_record(glyph, layer_id, glyph_key=None):
     if source is not None:
         paths = []
         for path in list(source.paths):
-            attributes = path.attributes
+            attributes = {name: path.attributes[name] for name in _STROKE_ATTRIBUTES
+                          if path.attributes.get(name) is not None}
+            if STROKE_COMPONENTS_KEY in attributes:
+                # A generated instance inherits node ordering, not a source's
+                # per-node identity. Resolve before copying the settings.
+                specs = stroke_component_specs(path)
+                for spec in specs:
+                    spec.pop('anchor', None)
+                attributes[STROKE_COMPONENTS_KEY] = specs
             paths.append({
                 'path': path, 'count': len(path.nodes), 'enabled': enabled(path),
                 'plain_fill': plain_fill(path),
-                'attributes': {name: attributes[name] for name in _STROKE_ATTRIBUTES
-                               if attributes.get(name) is not None},
+                'attributes': attributes,
                 'cap_curves': (cap_curve_of(path, False), cap_curve_of(path, True)),
                 'virtual': virtual_nodes(path), 'profile': path_profile(path)})
         # (The id keys the outlines and values read from it: it marks the content too.)
@@ -4578,7 +4999,7 @@ def convert_glyph(glyph, keep_marks=True):
     for layer in layers:
         cleanup_legacy_layer(layer)
     plans = [(layer, _expansion_plan(layer, True, upright=True)) for layer in layers]
-    count = sum(_apply_plan(layer, plan) for layer, plan in plans)
+    count = sum(_install_preview_outlines(layer, plan, None, True, ()) for layer, plan in plans)
     if not keep_marks:
         for layer in layers:
             _unmark(layer)
@@ -4733,7 +5154,7 @@ def _compute_conversion(glyph, layers, key, before_computing, started):
             record = None
             break
         record.append(tuple(steps))
-    count = sum(_apply_plan(layer, plan) for layer, plan in plans)
+    count = sum(_install_preview_outlines(layer, plan, None, True, ()) for layer, plan in plans)
     if record is not None:
         with _CONVERSIONS_LOCK:
             _CONVERSIONS[key] = tuple(record)

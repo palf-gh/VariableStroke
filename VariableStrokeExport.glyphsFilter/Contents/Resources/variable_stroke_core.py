@@ -1,5 +1,8 @@
 """Pure geometry for Variable Stroke. Coordinates are Glyphs font units."""
 from __future__ import division
+from collections import OrderedDict
+from functools import lru_cache
+from threading import Lock
 import math
 import width_profile
 
@@ -1217,6 +1220,11 @@ def _point_segment_distance(p, a, b):
     return math.hypot(p[0] - (a[0] + abx*t), p[1] - (a[1] + aby*t))
 
 
+_EDGE_FITS = OrderedDict()
+_EDGE_FITS_LOCK = Lock()
+_EDGE_FITS_LIMIT = 1024
+
+
 class _Side(object):
     """One side (sign +1 left, -1 right) of one centerline segment, trimmable by t."""
 
@@ -1334,6 +1342,26 @@ class _Side(object):
     def piece(self):
         if self.kind == 'line':
             return ('line', (self.start, self.end))
+        if self._modulation is not None:
+            return self._fit_piece()
+        # A changed node may move the adjacent joins. Reuse a fit only if its
+        # centerline, nib, trimmed endpoints and any fold target all match.
+        key = (tuple(map(tuple, self.pts)), self.sign, self.slant, self.n0, self.n1,
+               self.ta, self.tb, self.start, self.end, self.size_slopes,
+               tuple(self.target) if self.target is not None else None, self.target_dirs)
+        with _EDGE_FITS_LOCK:
+            fitted = _EDGE_FITS.get(key)
+            if fitted is not None:
+                _EDGE_FITS.move_to_end(key)
+                return fitted
+        fitted = self._fit_piece()
+        with _EDGE_FITS_LOCK:
+            _EDGE_FITS[key] = fitted
+            if len(_EDGE_FITS) > _EDGE_FITS_LIMIT:
+                _EDGE_FITS.popitem(last=False)
+        return fitted
+
+    def _fit_piece(self):
         ta, tb = self.ta, self.tb
         p0, p3 = self.start, self.end
         chord = length(sub(p3, p0))
@@ -1574,8 +1602,12 @@ def _fillet_edge(side, controls, samples, d0, d1):
         limit = max(length(sub(p0, center[0])), length(sub(p3, center[-1])))
 
         def fits(value):  # the fillet's middle, kept within the limit
-            return all(min(length(sub(cubic(*fillet(value), t), c)) for c in center) <= limit
-                       for t in (0.25, 0.5, 0.75))
+            controls = fillet(value)
+            for t in (0.25, 0.5, 0.75):
+                point = cubic(*controls, t)
+                if not any(length(sub(point, c)) <= limit for c in center):
+                    return False
+            return True
         if not fits(scale):
             lo, hi = 0.0, scale
             for _ in range(20):
@@ -2464,6 +2496,28 @@ def _swallows_next(a, b):
     return back > EPS and on >= size
 
 
+def _swallowed_by_next(b, c):
+    """True when b's offset lies wholly in the inner overlap with the side c
+    that follows it: the mirror of _swallows_next. The two edges meet before
+    b's start, so b never reaches the outline. A short straight piece leading
+    into a corner (a diagonal, a 2-unit vertical, then a bar) is the usual case:
+    joining b to c pulls c off its own offset, and the bar tapers."""
+    if b.kind != 'line' or c.kind != 'line':
+        return False
+    size = length(sub(b.end, b.start))
+    if size <= EPS:
+        return False
+    tb, tc = b.tangent(b.tb), c.tangent(c.ta)
+    denominator = tb[0]*tc[1] - tb[1]*tc[0]
+    if abs(denominator) < NEAR_STRAIGHT:
+        return False
+    gap = sub(c.start, b.end)
+    along = (gap[0]*tc[1] - gap[1]*tc[0]) / denominator
+    point = add(b.end, mul(tb, along))
+    on = _dot(sub(point, c.start), tc)
+    return -along >= size and on > EPS
+
+
 def _collapse_side(side, point):
     """Keep side in the outline as one piece of no length, on `point`."""
     side.start = side.end = point
@@ -2476,7 +2530,7 @@ def _collapse_side(side, point):
 
 def _join_chain(sides, widths, closed, breaks=()):
     """Join neighbouring sides. A side swallowed by the corner (see
-    _swallows_next) is skipped: its two neighbours meet each other, and the
+    _swallows_next, _swallowed_by_next) is skipped: its two neighbours meet each other, and the
     skipped side keeps a piece of no length on that join so every centerline
     segment still has one piece per side."""
     breaks = set(breaks)
@@ -2498,7 +2552,11 @@ def _join_chain(sides, widths, closed, breaks=()):
             if not closed and index == count - 1:
                 break  # nothing follows the last side
             if not _swallows_next(sides[k], sides[index]):
-                break
+                following = (index + 1) % count
+                if index in breaks or following == k or \
+                        (not closed and index + 1 >= count) or \
+                        not _swallowed_by_next(sides[index], sides[following]):
+                    break
             skipped.append(index)
             j += 1
         index = j % count
@@ -3732,29 +3790,77 @@ def _scale_handles(points, start, end):
     return (p0, add(p0, mul(sub(p1, p0), start)), add(p3, mul(sub(p2, p3), end)), p3)
 
 
+_RIBBON_SAMPLE_STEPS = 96
+
+
+def _ribbon_sample(points, samples, index):
+    point = samples[index]
+    if point is None:
+        point = samples[index] = cubic(*points, index / _RIBBON_SAMPLE_STEPS)
+    return point
+
+
+def _ribbon_turns(projected):
+    """Sample indices on either side of each projected cubic extremum."""
+    p0, p1, p2, p3 = projected
+    d0, d1, d2 = p1 - p0, p2 - p1, p3 - p2
+    if min(d0, d1, d2) > 0 or max(d0, d1, d2) < 0:
+        return ()
+    a, b, c = d0 - 2 * d1 + d2, 2 * (d1 - d0), d0
+    if abs(a) <= 1e-14 * max(abs(b), abs(c), 1.0):
+        roots = (-c / b,) if b else ()
+    else:
+        discriminant = b * b - 4 * a * c
+        if discriminant <= 0:
+            return ()
+        q = -0.5 * (b + math.copysign(math.sqrt(discriminant), b))
+        roots = (q / a, c / q)
+    steps = _RIBBON_SAMPLE_STEPS
+    return tuple(sorted({index for root in roots if 0 < root < 1
+                         for index in (int(root * steps), int(root * steps) + 1)
+                         if 0 < index < steps}))
+
+
 def _ribbon_hit(points, origin, tangent, normal_vector, samples=None):
-    """Signed distance, along `normal_vector`, where the cubic crosses the
-    normal through `origin`. The nearest crossing wins."""
-    best = None
-    previous = None
+    """Find the nearest crossing with the same sampled interpolation as before."""
     if samples is None:
-        samples = [cubic(*points, i / 96) for i in range(97)]
+        samples = [None] * (_RIBBON_SAMPLE_STEPS + 1)
     ox, oy = origin
-    nx, ny = normal_vector
     tx, ty = tangent
-    for x, y in samples:
-        dx, dy = x - ox, y - oy
-        along = dx * tx + dy * ty
-        if previous is not None and previous[2] * along <= 0:
-            px, py, prior_along = previous
-            signed = dx * nx + dy * ny
-            prior_signed = px * nx + py * ny
-            denom = abs(prior_along) + abs(along)
-            distance = signed if denom < 1e-12 else (
-                prior_signed * (abs(along) / denom) + signed * (abs(prior_along) / denom))
-            if best is None or abs(distance) < abs(best):
-                best = distance
-        previous = (dx, dy, along)
+    nx, ny = normal_vector
+    projected = tuple((x - ox) * tx + (y - oy) * ty for x, y in points)
+    if min(projected) > 0 or max(projected) < 0:
+        return None
+    # A coincident projection needs the original sample-by-sample comparison.
+    if not any(projected):
+        stops = range(_RIBBON_SAMPLE_STEPS + 1)
+    else:
+        stops = (0, *_ribbon_turns(projected), _RIBBON_SAMPLE_STEPS)
+
+    best = None
+    for lo, hi in zip(stops, stops[1:]):
+        lx, ly = _ribbon_sample(points, samples, lo)
+        hx, hy = _ribbon_sample(points, samples, hi)
+        left = (lx - ox) * tx + (ly - oy) * ty
+        right = (hx - ox) * tx + (hy - oy) * ty
+        if left * right > 0:
+            continue
+        increasing = left < right
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            x, y = _ribbon_sample(points, samples, mid)
+            along = (x - ox) * tx + (y - oy) * ty
+            if (along < 0) == increasing:
+                lo, lx, ly, left = mid, x, y, along
+            else:
+                hi, hx, hy, right = mid, x, y, along
+        near = (lx - ox) * nx + (ly - oy) * ny
+        far = (hx - ox) * nx + (hy - oy) * ny
+        denom = abs(left) + abs(right)
+        distance = far if denom < 1e-12 else (
+            near * (abs(right) / denom) + far * (abs(left) / denom))
+        if best is None or abs(distance) < abs(best):
+            best = distance
     return best
 
 
@@ -3791,22 +3897,25 @@ def _ribbon_targets(segment):
     return targets
 
 
-def _ribbon_loss(left, right, segment, targets=None):
-    """How far the two edges sit from the nib, and how far their middle sits
-    from the centreline. A missed edge is unusable."""
+def _ribbon_hits(points, targets):
+    samples = [None] * (_RIBBON_SAMPLE_STEPS + 1)
+    hits = []
+    for centre, tangent, axis, _ in targets:
+        hit = _ribbon_hit(points, centre, tangent, axis, samples)
+        if hit is None:
+            return None
+        hits.append(hit)
+    return hits
+
+
+def _ribbon_loss_from_hits(left_hits, right_hits, targets):
+    if left_hits is None or right_hits is None:
+        return None
     total = 0.0
     worst = 0.0
     drift = 0.0
-    if targets is None:
-        targets = _ribbon_targets(segment)
-    # All 15 normals intersect the same two candidate curves. Sample each
-    # curve once per candidate rather than once per normal.
-    left_samples = [cubic(*left, i / 96) for i in range(97)]
-    right_samples = [cubic(*right, i / 96) for i in range(97)]
-    for centre, tangent, axis, ideal in targets:
-        left_hit = _ribbon_hit(left, centre, tangent, axis, left_samples)
-        right_hit = _ribbon_hit(right, centre, tangent, axis, right_samples)
-        if left_hit is None or right_hit is None or left_hit * right_hit >= 0:
+    for left_hit, right_hit, (_, _, _, ideal) in zip(left_hits, right_hits, targets):
+        if left_hit * right_hit >= 0:
             return None
         thickness = abs(left_hit - right_hit)
         centre_shift = (left_hit + right_hit) / 2.0
@@ -3814,6 +3923,13 @@ def _ribbon_loss(left, right, segment, targets=None):
         worst = max(worst, abs(thickness - ideal) / max(ideal, EPS))
         drift = max(drift, abs(centre_shift))
     return total, worst, drift
+
+
+def _ribbon_loss(left, right, segment, targets=None):
+    """How far the two edges sit from the nib and their middle from the centreline."""
+    if targets is None:
+        targets = _ribbon_targets(segment)
+    return _ribbon_loss_from_hits(_ribbon_hits(left, targets), _ribbon_hits(right, targets), targets)
 
 
 def _piece_between(contours, start, end):
@@ -3827,6 +3943,47 @@ def _piece_between(contours, start, end):
             if forward or backward:
                 return contour, index
     return None, None
+
+
+@lru_cache(maxsize=256)
+def _fit_ribbon_scales(left, right, segment):
+    """Fit tangent lengths in relative coordinates so a move can reuse the fit."""
+    targets = _ribbon_targets(segment)
+
+    @lru_cache(maxsize=64)
+    def left_hits(start, end):
+        return _ribbon_hits(_scale_handles(left, start, end), targets)
+
+    @lru_cache(maxsize=64)
+    def right_hits(start, end):
+        return _ribbon_hits(_scale_handles(right, start, end), targets)
+
+    current = _ribbon_loss_from_hits(left_hits(1.0, 1.0), right_hits(1.0, 1.0), targets)
+    # A few percent is the fit. The s spine is well past this.
+    if current is None or (current[1] < 0.05 and current[2] < 0.4):
+        return None
+    scales = [1.0, 1.0, 1.0, 1.0]
+    best = current
+    step = 0.25
+    for _ in range(10):
+        for which in range(4):
+            best_scale = scales[which]
+            if best is None:
+                continue
+            for delta in (step, -step, step * 0.5, -step * 0.5):
+                trial = scales[:]
+                trial[which] = min(2.8, max(0.15, scales[which] + delta))
+                score = _ribbon_loss_from_hits(
+                    left_hits(trial[0], trial[1]), right_hits(trial[2], trial[3]), targets)
+                if score is not None and score[0] < best[0] - 1e-9:
+                    best = score
+                    best_scale = trial[which]
+            scales[which] = best_scale
+        step *= 0.55
+    revised = best
+    if revised is None or revised[0] > current[0] * 0.25:
+        return None
+    return tuple(scales)
 
 
 def settle_ribbon(contours, segments, edges, closed=False, skip=()):
@@ -3862,35 +4019,18 @@ def settle_ribbon(contours, segments, edges, closed=False, skip=()):
                 left_at is right_at and left_index == right_index):
             continue
         left, right = left_at[left_index][1], right_at[right_index][1]
-        targets = _ribbon_targets(segment)
-        current = _ribbon_loss(left, right, segment, targets)
-        # A few percent is the fit. The s spine is well past this.
-        if current is None or (current[1] < 0.05 and current[2] < 0.4):
-            continue
-        scales = [1.0, 1.0, 1.0, 1.0]
-        best = current
-        step = 0.25
-        for _ in range(10):
-            for which in range(4):
-                best_scale = scales[which]
-                if best is None:
-                    continue
-                for delta in (step, -step, step * 0.5, -step * 0.5):
-                    trial = scales[:]
-                    trial[which] = min(2.8, max(0.15, scales[which] + delta))
-                    score = _ribbon_loss(
-                        _scale_handles(left, trial[0], trial[1]),
-                        _scale_handles(right, trial[2], trial[3]), segment, targets)
-                    if score is not None and score[0] < best[0] - 1e-9:
-                        best = score
-                        best_scale = trial[which]
-                scales[which] = best_scale
-            step *= 0.55
-        revised = best
-        if revised is None or revised[0] > current[0] * 0.25:
-            continue
-        left_at[left_index] = ('cubic', _scale_handles(left, scales[0], scales[1]))
-        right_at[right_index] = ('cubic', _scale_handles(right, scales[2], scales[3]))
+        origin = segment[1][0]
+
+        def relative(points):
+            # Drop floating-point noise after translating the same curves.
+            return tuple((round(x - origin[0], 9), round(y - origin[1], 9))
+                         for x, y in points)
+
+        relative_segment = ('cubic', relative(segment[1]), _nib(segment[2]), _nib(segment[3]))
+        scales = _fit_ribbon_scales(relative(left), relative(right), relative_segment)
+        if scales is not None:
+            left_at[left_index] = ('cubic', _scale_handles(left, scales[0], scales[1]))
+            right_at[right_index] = ('cubic', _scale_handles(right, scales[2], scales[3]))
     return contours
 
 
