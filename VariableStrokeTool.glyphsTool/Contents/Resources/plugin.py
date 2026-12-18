@@ -161,6 +161,44 @@ def _one_sided_drag_values(reach, near, far, pct, offset, sign):
 # directly whenever a glyph is switched ON (tool panel or context menu).
 _STROKE_FONTS = {}
 
+# Fonts that may hold stroke paths, by objc.pyobjc_id(font): stroke glyphs, or
+# stroke paths without the glyph key (a copy from an interpolated font). One scan
+# per font once it has opened; see _font_may_have_strokes.
+_MAY_STROKE_FONTS = {}
+
+# Set when the layer processor let layers through unprepared because no open
+# font was known to hold strokes yet (fonts are scanned only once they opened).
+_PREPARE_SKIPPED = []
+
+
+def _strokes_possible():
+    """False while no open font is known to hold stroke paths. Pure Python:
+    Glyphs asks the layer processor about every layer it prepares, including
+    every smart component interpolation, millions of times while a CJK font
+    built from nested smart components opens."""
+    return True in _STROKE_FONTS.values() or True in _MAY_STROKE_FONTS.values()
+
+
+def _font_may_have_strokes(font):
+    key = objc.pyobjc_id(font)
+    known = _MAY_STROKE_FONTS.get(key)
+    if known is None:
+        known = _MAY_STROKE_FONTS[key] = any(
+            glyph.userData.get(GLYPH_KEY) is not None or
+            any(enabled(path) for layer in glyph.layers for path in layer.paths)
+            for glyph in font.glyphs)
+    return known
+
+
+def _prepare_skipped_strokes(font):
+    """Have Glyphs prepare again the stroke layers of a font whose layers went
+    through unprepared while it was opening."""
+    for glyph in font.glyphs:
+        for layer in glyph.layers:
+            paths = [path for path in layer.paths if enabled(path)]
+            if paths:
+                _invalidate(layer, paths)
+
 
 def _ensure_export_filter(font):
     # PreInterpolationFilter expands each master before interpolation (static and
@@ -1986,6 +2024,12 @@ class VariableStrokeLayerProcessor(NSObject):
 
     @objc.signature(b'Z@:@@o^@')
     def processLayer_extraHandles_error_(self, layer, extraHandles, error):
+        # Before touching the layer: no open font holds strokes (or the opening
+        # one is not scanned yet; _sync_export_filters prepares those again).
+        if not _strokes_possible():
+            if not _PREPARE_SKIPPED:
+                _PREPARE_SKIPPED.append(True)
+            return True, None
         # Glyphs prepares export layers on worker threads while holding their
         # shape read lock. Replacing paths here deadlocks; the export filter
         # converts those layers later in the export pipeline.
@@ -3676,6 +3720,7 @@ class VariableStrokeTool(SelectTool):
             font = document.font if document is not None else None
             if font is not None:
                 _STROKE_FONTS.pop(id(font), None)
+                _MAY_STROKE_FONTS.pop(objc.pyobjc_id(font), None)
             url = document.fileURL() if document is not None else None
             start_thumbnails.note_closed(url.path() if url is not None else None)
         except Exception:
@@ -3798,7 +3843,14 @@ class VariableStrokeTool(SelectTool):
             return
         self._syncing_export = True
         try:
+            # A font opening while no stroke font was open had its layers let
+            # through unprepared (see processLayer_extraHandles_error_).
+            skipped = bool(_PREPARE_SKIPPED)
+            del _PREPARE_SKIPPED[:]
             for font in list(Glyphs.fonts):
+                unscanned = objc.pyobjc_id(font) not in _MAY_STROKE_FONTS
+                if _font_may_have_strokes(font) and unscanned and skipped:
+                    _prepare_skipped_strokes(font)
                 if self._font_has_strokes(font):
                     _ensure_export_filter(font)
         finally:

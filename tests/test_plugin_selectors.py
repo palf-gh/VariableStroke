@@ -20,6 +20,9 @@ class SelectorTests(unittest.TestCase):
                     and n.name == '_sync_export_filters')
         sync.decorator_list = []
         namespace = {'_STROKE_FONTS': {}, 'EXPORT_FILTER': 'VariableStrokeExport',
+                     '_MAY_STROKE_FONTS': {}, '_PREPARE_SKIPPED': [],
+                     'objc': types.SimpleNamespace(pyobjc_id=id),
+                     '_font_may_have_strokes': lambda font: False,
                      'GSCustomParameter': lambda name, value: types.SimpleNamespace(
                          name=name, value=value)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ensure, sync], type_ignores=[])),
@@ -1052,6 +1055,78 @@ class CompareStringHookTests(unittest.TestCase):
                                             parent=object())
         self.assertEqual(self.compare(smart_layer), 'native')
         self.assertEqual(self.enabled_calls, [])
+
+
+class StrokeFontGateTests(unittest.TestCase):
+    """The layer processor runs for every layer Glyphs prepares, smart component
+    interpolations included."""
+
+    def setUp(self):
+        module = ast.parse(PLUGIN.read_text())
+        functions = [node for node in module.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ('_strokes_possible', '_font_may_have_strokes')]
+        classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
+        methods = [node for node in classes['VariableStrokeLayerProcessor'].body
+                   if isinstance(node, ast.FunctionDef)
+                   and node.name == 'processLayer_extraHandles_error_']
+        methods += [node for node in classes['VariableStrokeTool'].body
+                    if isinstance(node, ast.FunctionDef) and node.name == '_sync_export_filters']
+        for node in methods:
+            node.decorator_list = []
+        self.prepared = []
+        self.namespace = {
+            '_STROKE_FONTS': {}, '_MAY_STROKE_FONTS': {}, '_PREPARE_SKIPPED': [],
+            'GLYPH_KEY': 'glyph', 'objc': types.SimpleNamespace(pyobjc_id=id),
+            'enabled': lambda path: path.get('stroke', False),
+            '_prepare_skipped_strokes': self.prepared.append,
+            '_ensure_export_filter': lambda font: None,
+        }
+        exec(compile(ast.fix_missing_locations(
+            ast.Module(body=functions + methods, type_ignores=[])), str(PLUGIN), 'exec'),
+            self.namespace)
+
+    def font(self, glyph_key=None, stroke_path=False):
+        layer = types.SimpleNamespace(paths=[{'stroke': stroke_path}])
+        glyph = types.SimpleNamespace(userData={'glyph': glyph_key} if glyph_key is not None
+                                      else {}, layers=[layer])
+        return types.SimpleNamespace(glyphs=[glyph])
+
+    def sync(self, *fonts):
+        self.namespace['Glyphs'] = types.SimpleNamespace(fonts=list(fonts))
+        owner = types.SimpleNamespace(_syncing_export=False, _font_has_strokes=lambda f: False)
+        self.namespace['_sync_export_filters'](owner)
+
+    def test_processor_touches_nothing_without_a_stroke_font(self):
+        reads = []
+
+        class Watched:
+            def __getattr__(self, name):
+                reads.append(name)
+                return None
+
+        process = self.namespace['processLayer_extraHandles_error_']
+        self.assertEqual(process(None, Watched(), None, None), (True, None))
+        self.assertEqual(reads, [])
+        self.assertEqual(self.namespace['_PREPARE_SKIPPED'], [True])
+
+    def test_stroke_paths_without_the_glyph_key_count(self):
+        may = self.namespace['_font_may_have_strokes']
+        fonts = [self.font(), self.font(stroke_path=True), self.font(glyph_key=False)]
+        self.assertEqual([may(font) for font in fonts], [False, True, True])
+        self.assertTrue(self.namespace['_strokes_possible']())
+
+    def test_a_stroke_font_opened_while_skipping_is_prepared_again(self):
+        plain, strokes = self.font(), self.font(glyph_key=True)
+        self.namespace['_PREPARE_SKIPPED'].append(True)
+        self.sync(plain, strokes)
+        self.assertEqual(self.prepared, [strokes])
+        self.assertEqual(self.namespace['_PREPARE_SKIPPED'], [])
+        self.sync(plain, strokes)  # scanned once, prepared once
+        self.assertEqual(self.prepared, [strokes])
+
+    def test_nothing_is_prepared_again_when_nothing_was_skipped(self):
+        self.sync(self.font(glyph_key=True))
+        self.assertEqual(self.prepared, [])
 
 
 if __name__ == '__main__':
