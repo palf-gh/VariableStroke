@@ -1,6 +1,8 @@
 """Catch PyObjC selector/argument mismatches before Glyphs loads the class."""
 import ast
 import math
+import os
+import tempfile
 import types
 import uuid
 import unittest
@@ -1064,7 +1066,8 @@ class StrokeFontGateTests(unittest.TestCase):
     def setUp(self):
         module = ast.parse(PLUGIN.read_text())
         functions = [node for node in module.body if isinstance(node, ast.FunctionDef)
-                     and node.name in ('_strokes_possible', '_font_may_have_strokes')]
+                     and node.name in ('_strokes_possible', '_font_may_have_strokes',
+                                       '_file_mentions_strokes')]
         classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
         methods = [node for node in classes['VariableStrokeLayerProcessor'].body
                    if isinstance(node, ast.FunctionDef)
@@ -1077,6 +1080,7 @@ class StrokeFontGateTests(unittest.TestCase):
         self.namespace = {
             '_STROKE_FONTS': {}, '_MAY_STROKE_FONTS': {}, '_PREPARE_SKIPPED': [],
             'GLYPH_KEY': 'glyph', 'objc': types.SimpleNamespace(pyobjc_id=id),
+            'os': os, '_STROKE_KEY_PREFIX': b'com.codex.VariableStroke',
             'enabled': lambda path: path.get('stroke', False),
             '_prepare_skipped_strokes': self.prepared.append,
             '_ensure_export_filter': lambda font: None,
@@ -1089,7 +1093,7 @@ class StrokeFontGateTests(unittest.TestCase):
         layer = types.SimpleNamespace(paths=[{'stroke': stroke_path}])
         glyph = types.SimpleNamespace(userData={'glyph': glyph_key} if glyph_key is not None
                                       else {}, layers=[layer])
-        return types.SimpleNamespace(glyphs=[glyph])
+        return types.SimpleNamespace(glyphs=[glyph], filepath=None)
 
     def sync(self, *fonts):
         self.namespace['Glyphs'] = types.SimpleNamespace(fonts=list(fonts))
@@ -1114,6 +1118,21 @@ class StrokeFontGateTests(unittest.TestCase):
         fonts = [self.font(), self.font(stroke_path=True), self.font(glyph_key=False)]
         self.assertEqual([may(font) for font in fonts], [False, True, True])
         self.assertTrue(self.namespace['_strokes_possible']())
+
+    def test_a_saved_font_is_judged_by_its_file(self):
+        may = self.namespace['_font_may_have_strokes']
+        with tempfile.TemporaryDirectory() as folder:
+            plain = Path(folder, 'plain.glyphs')
+            plain.write_bytes(b'{\nglyphs = ();\n}')
+            strokes = Path(folder, 'strokes.glyphspackage', 'glyphs')
+            strokes.mkdir(parents=True)
+            (strokes / 'a.glyph').write_bytes(b'"com.codex.VariableStroke.enabled" = 1;')
+            # The file wins over the glyphs: they are not read at all.
+            fonts = [types.SimpleNamespace(filepath=str(plain), glyphs=None),
+                     types.SimpleNamespace(filepath=str(strokes.parent), glyphs=None),
+                     types.SimpleNamespace(filepath=str(Path(folder, 'gone.glyphs')),
+                                           glyphs=self.font(glyph_key=True).glyphs)]
+            self.assertEqual([may(font) for font in fonts], [False, True, True])
 
     def test_a_stroke_font_opened_while_skipping_is_prepared_again(self):
         plain, strokes = self.font(), self.font(glyph_key=True)

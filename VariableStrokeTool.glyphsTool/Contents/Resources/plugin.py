@@ -4,6 +4,7 @@ import collections
 import ctypes
 import functools
 import math
+import os
 import time
 import traceback
 import uuid
@@ -179,14 +180,43 @@ def _strokes_possible():
     return True in _STROKE_FONTS.values() or True in _MAY_STROKE_FONTS.values()
 
 
+# Every stroke key (GLYPH_KEY, PATH_KEY, ...) starts with this.
+_STROKE_KEY_PREFIX = b'com.codex.VariableStroke'
+
+
+def _file_mentions_strokes(path):
+    """Whether the font file (or package / UFO folder) at `path` holds any stroke
+    key; None when it cannot be read. A few milliseconds for a 5 MB file, where
+    reading every path of a CJK font through PyObjC takes seconds."""
+    if not path:
+        return None
+    try:
+        if os.path.isdir(path):
+            for folder, _, names in os.walk(path):
+                for name in names:
+                    with open(os.path.join(folder, name), 'rb') as handle:
+                        if _STROKE_KEY_PREFIX in handle.read():
+                            return True
+            return False
+        with open(path, 'rb') as handle:
+            return _STROKE_KEY_PREFIX in handle.read()
+    except (OSError, TypeError):
+        return None
+
+
 def _font_may_have_strokes(font):
     key = objc.pyobjc_id(font)
     known = _MAY_STROKE_FONTS.get(key)
     if known is None:
-        known = _MAY_STROKE_FONTS[key] = any(
-            glyph.userData.get(GLYPH_KEY) is not None or
-            any(enabled(path) for layer in glyph.layers for path in layer.paths)
-            for glyph in font.glyphs)
+        # Scanned right after the font opened: its file still matches it. Fonts
+        # without a file (new, unsaved) are read glyph by glyph.
+        known = _file_mentions_strokes(font.filepath)
+        if known is None:
+            known = any(
+                glyph.userData.get(GLYPH_KEY) is not None or
+                any(enabled(path) for layer in glyph.layers for path in layer.paths)
+                for glyph in font.glyphs)
+        _MAY_STROKE_FONTS[key] = known
     return known
 
 
