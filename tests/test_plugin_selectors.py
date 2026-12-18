@@ -1067,11 +1067,12 @@ class StrokeFontGateTests(unittest.TestCase):
         module = ast.parse(PLUGIN.read_text())
         functions = [node for node in module.body if isinstance(node, ast.FunctionDef)
                      and node.name in ('_strokes_possible', '_font_may_have_strokes',
-                                       '_file_mentions_strokes')]
+                                       '_file_mentions_strokes', '_known_without_strokes')]
         classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
         methods = [node for node in classes['VariableStrokeLayerProcessor'].body
                    if isinstance(node, ast.FunctionDef)
-                   and node.name == 'processLayer_extraHandles_error_']
+                   and node.name in ('processLayer_extraHandles_error_',
+                                     'interpolateLayer_glyph_interpolation_error_')]
         methods += [node for node in classes['VariableStrokeTool'].body
                     if isinstance(node, ast.FunctionDef) and node.name == '_sync_export_filters']
         for node in methods:
@@ -1112,6 +1113,33 @@ class StrokeFontGateTests(unittest.TestCase):
         self.assertEqual(process(None, Watched(), None, None), (True, None))
         self.assertEqual(reads, [])
         self.assertEqual(self.namespace['_PREPARE_SKIPPED'], [True])
+
+    def test_interpolation_touches_nothing_without_a_stroke_font(self):
+        reads = []
+
+        class Watched:
+            def __getattr__(self, name):
+                reads.append(name)
+                return None
+
+        interpolate = self.namespace['interpolateLayer_glyph_interpolation_error_']
+        self.assertEqual(interpolate(None, Watched(), Watched(), Watched(), None), (True, None))
+        self.assertEqual(reads, [])
+        self.assertEqual(self.namespace['_PREPARE_SKIPPED'], [True])
+
+    def test_a_scanned_font_without_strokes_is_skipped_beside_a_stroke_font(self):
+        plain, strokes = self.font(), self.font(glyph_key=True)
+        known = self.namespace['_known_without_strokes']
+        glyph = lambda font: types.SimpleNamespace(parent=font)
+        self.assertFalse(known(glyph(plain)))  # not scanned yet: unknown
+        self.namespace['_font_may_have_strokes'](plain)
+        self.namespace['_font_may_have_strokes'](strokes)
+        self.assertTrue(self.namespace['_strokes_possible']())
+        self.assertTrue(known(glyph(plain)))
+        self.assertFalse(known(glyph(strokes)))
+        self.assertFalse(known(None))
+        self.namespace['_STROKE_FONTS'][id(plain)] = True  # a glyph switched ON
+        self.assertFalse(known(glyph(plain)))
 
     def test_stroke_paths_without_the_glyph_key_count(self):
         may = self.namespace['_font_may_have_strokes']

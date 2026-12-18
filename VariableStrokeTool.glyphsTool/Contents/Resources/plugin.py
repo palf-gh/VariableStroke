@@ -158,8 +158,9 @@ def _one_sided_drag_values(reach, near, far, pct, offset, sign):
     return max(1.0, round(total / 2.0, 1)), round(sign * (near_new - far_share) / total * 100.0, 1)
 
 
-# Fonts known to use strokes, by id(font). Filled lazily by one scan per font and
-# directly whenever a glyph is switched ON (tool panel or context menu).
+# Fonts known to use strokes, by objc.pyobjc_id(font) (the Glyphs object; id() of
+# its Python proxy changes from call to call). Filled lazily by one scan per font
+# and directly whenever a glyph is switched ON (tool panel or context menu).
 _STROKE_FONTS = {}
 
 # Fonts that may hold stroke paths, by objc.pyobjc_id(font): stroke glyphs, or
@@ -178,6 +179,19 @@ def _strokes_possible():
     every smart component interpolation, millions of times while a CJK font
     built from nested smart components opens."""
     return True in _STROKE_FONTS.values() or True in _MAY_STROKE_FONTS.values()
+
+
+def _known_without_strokes(glyph):
+    """True when `glyph`'s font was scanned, holds no strokes and has no glyph
+    switched ON since. A font not scanned yet (one still opening) is unknown."""
+    try:
+        font = glyph.parent if glyph is not None else None
+        if font is None:
+            return False
+        key = objc.pyobjc_id(font)
+        return _MAY_STROKE_FONTS.get(key) is False and not _STROKE_FONTS.get(key)
+    except Exception:
+        return False
 
 
 # Every stroke key (GLYPH_KEY, PATH_KEY, ...) starts with this.
@@ -235,7 +249,7 @@ def _ensure_export_filter(font):
     # variable exports); Filter stays as a fallback and finds nothing left to do.
     if font is None:
         return
-    _STROKE_FONTS[id(font)] = True
+    _STROKE_FONTS[objc.pyobjc_id(font)] = True
     for instance in font.instances:
         for name in ('PreInterpolationFilter', 'Filter'):
             if any(parameter.name == name and str(parameter.value).split(';')[0] == EXPORT_FILTER
@@ -2065,6 +2079,8 @@ class VariableStrokeLayerProcessor(NSObject):
         # converts those layers later in the export pipeline.
         if not NSThread.isMainThread():
             return True, None
+        if _known_without_strokes(layer.parent):
+            return True, None
         start = time.perf_counter() if PROFILE.enabled else None
         name = 'prepare layer: no strokes'
         try:
@@ -2104,6 +2120,16 @@ class VariableStrokeLayerProcessor(NSObject):
 
     @objc.signature(b'Z@:@@@o^@')
     def interpolateLayer_glyph_interpolation_error_(self, layer, glyph, interpolation, error):
+        # Glyphs calls this for every layer it interpolates, every smart component
+        # included: skip before reading anything while no open font holds strokes
+        # (see processLayer_extraHandles_error_), or when the glyph's font is
+        # known to hold none although another open font does.
+        if not _strokes_possible():
+            if not _PREPARE_SKIPPED:
+                _PREPARE_SKIPPED.append(True)
+            return True, None
+        if _known_without_strokes(glyph):
+            return True, None
         # Instances in the preview, interpolation previews, virtual masters: carry
         # the ON state, stroke settings and blended values onto the new layer.
         try:
@@ -3749,7 +3775,7 @@ class VariableStrokeTool(SelectTool):
             document = notification.object()
             font = document.font if document is not None else None
             if font is not None:
-                _STROKE_FONTS.pop(id(font), None)
+                _STROKE_FONTS.pop(objc.pyobjc_id(font), None)
                 _MAY_STROKE_FONTS.pop(objc.pyobjc_id(font), None)
             url = document.fileURL() if document is not None else None
             start_thumbnails.note_closed(url.path() if url is not None else None)
@@ -3859,7 +3885,7 @@ class VariableStrokeTool(SelectTool):
     def _font_has_strokes(self, font):
         # Scanning a large (e.g. CJK) font is slow, so it happens once per font; turning
         # a glyph ON marks the font directly (see _set_enabled).
-        key = id(font)
+        key = objc.pyobjc_id(font)
         if key not in _STROKE_FONTS:
             _STROKE_FONTS[key] = any(glyph.userData.get(GLYPH_KEY) for glyph in font.glyphs)
         return _STROKE_FONTS[key]
