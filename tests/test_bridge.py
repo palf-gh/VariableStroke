@@ -76,6 +76,136 @@ class BridgeTests(unittest.TestCase):
         return {(item['at_end'], item['side']): item
                 for item in bridge.cap_tangent_controls(path)}
 
+    def slanted_oval(self, curve='arc', fullness=(100, 100)):
+        """A slanted ellipse with nodes at its extremes, wide and flat nib."""
+        points = [(582, 215), (646, 304), (646, 382), (646, 439), (612, 481), (562, 481),
+                  (486, 481), (421, 393), (421, 313), (421, 255), (455, 215), (506, 215)]
+        path = Path([Node(x, y, 'curve' if i % 3 == 2 else 'offcurve')
+                     for i, (x, y) in enumerate(points)], closed=True)
+        for node in path.nodes:
+            node.userData.clear()
+        path.attributes[bridge.STROKE_WIDTH_KEY] = 112
+        path.attributes[bridge.STROKE_HEIGHT_KEY] = 25
+        if curve is not None:
+            path.attributes[bridge.CURVE_KEY] = curve
+        if fullness is not None:
+            path.attributes.update(zip(bridge.ARC_KEYS, fullness))
+        Layer([path])
+        return path
+
+    def ellipse_error(self, contour):
+        """Largest distance of a contour from the ellipse through its extremes."""
+        points = [bridge.cubic(*piece[1], i/16.0) for piece in contour for i in range(16)]
+        xs, ys = [p[0] for p in points], [p[1] for p in points]
+        cx, cy = (min(xs)+max(xs))/2, (min(ys)+max(ys))/2
+        rx, ry = (max(xs)-min(xs))/2, (max(ys)-min(ys))/2
+        lean = ((max(points)[1] - cy)/ry + (max(points, key=lambda p: p[1])[0] - cx)/rx) / 2
+        return max(abs(math.sqrt(max(0.0, (a*a - 2*lean*a*b + b*b) / (1-lean*lean))) - 1)
+                   for a, b in (((x-cx)/rx, (y-cy)/ry) for x, y in points)) * max(rx, ry)
+
+    def curvature_jumps(self, contours):
+        """|curvature after / before - 1| at each smooth node of closed contours."""
+        def bend(points):
+            (x0, y0), (x1, y1), (x2, y2) = points
+            hx, hy = x1 - x0, y1 - y0
+            return abs(hx*(y2-y0) - hy*(x2-x0)) / math.hypot(hx, hy)**3
+        return [abs(bend(piece[1][:3]) / bend(contour[k-1][1][:0:-1]) - 1)
+                for contour in contours for k, piece in enumerate(contour)]
+
+    def test_arcs_draw_an_oval_without_corners_or_lumps(self):
+        pen = bridge.curves_for_path(self.slanted_oval('pen'))
+        path = self.slanted_oval()
+        arc = bridge.curves_for_path(path)
+        self.assertLess(max(map(self.ellipse_error, arc)),
+                        max(map(self.ellipse_error, pen)) / 2)
+        self.assertLess(max(self.curvature_jumps(arc)), max(self.curvature_jumps(pen)) / 2)
+        # One structure, so masters interpolate; the set thickness at the extremes.
+        self.assertEqual([[kind for kind, _ in contour] for contour in pen],
+                         [[kind for kind, _ in contour] for contour in arc])
+        for before, after in zip(pen, arc):
+            for axis in (0, 1):
+                for pick in (min, max):
+                    self.assertAlmostEqual(pick(piece[1][0][axis] for piece in before),
+                                           pick(piece[1][0][axis] for piece in after), 6)
+            for piece, following in zip(after, after[1:] + after[:1]):
+                self.assertEqual(piece[1][-1], following[1][0])
+        # The width handles sit on the outline's own nodes.
+        corners = [piece[1][0] for contour in arc for piece in contour]
+        for _, pair in bridge.edges_for_path(path):
+            for point in pair:
+                self.assertLess(min(math.dist(point, corner) for corner in corners), 1e-6)
+
+    def test_arcs_work_on_open_strokes(self):
+        def outline(curve):
+            path = self.falling_stroke()
+            path.attributes[bridge.CURVE_KEY] = curve
+            return bridge.curves_for_path(path)
+        pen, arc = outline('pen'), outline('arc')
+        self.assertNotEqual(pen, arc)
+        for before, after in zip(pen, arc):
+            self.assertEqual([(kind, p[0], p[-1]) for kind, p in before],
+                             [(kind, p[0], p[-1]) for kind, p in after])
+            for (kind, old), (_, new) in zip(before, after):
+                if kind == 'cubic':  # the edges leave in the same directions
+                    for a, b, c in ((0, 1, 1), (3, 2, 2)):
+                        u = (old[b][0]-old[a][0], old[b][1]-old[a][1])
+                        v = (new[c][0]-new[a][0], new[c][1]-new[a][1])
+                        self.assertAlmostEqual((u[0]*v[1]-u[1]*v[0]) /
+                                               (math.hypot(*u)*math.hypot(*v)), 0, 6)
+
+    def test_arcs_reach_instances_and_blend_their_fullness(self):
+        first, second = self.slanted_oval(fullness=(100, 120)), self.slanted_oval()
+        second.attributes[bridge.ARC_KEYS[1]] = 200
+        # The first master draws arcs by its default, not by the path.
+        del first.attributes[bridge.CURVE_KEY]
+        first.parent.master = types.SimpleNamespace(
+            userData={bridge.MASTER_CURVE_KEY: 'arc'}, italicAngle=0)
+        glyph = types.SimpleNamespace(layers={'a': first.parent, 'b': second.parent},
+                                      userData={bridge.GLYPH_KEY: True})
+        target = self.slanted_oval(None, None)
+        self.assertTrue(bridge.interpolate_layer(target.parent, glyph, {'a': 0.5, 'b': 0.5}))
+        self.assertEqual(bridge.arc_of(target), (100, 160))
+
+    def test_straight_and_s_shaped_strokes_keep_the_pen(self):
+        for nodes in ([Node(0, 0), Node(0, 200)],
+                      [Node(0, 0), Node(100, 0, 'offcurve'), Node(100, 200, 'offcurve'),
+                       Node(200, 200, 'curve')]):
+            path = Path(nodes)
+            Layer([path])
+            pen = bridge.curves_for_path(path)
+            path.attributes[bridge.CURVE_KEY] = 'arc'
+            self.assertEqual(bridge.curves_for_path(path), pen)
+
+    def test_arcs_are_the_same_walked_the_other_way(self):
+        path = self.slanted_oval(fullness=(110, 180))
+        there = bridge.curves_for_path(path)
+        back = bridge.curves_for_path(bridge._reversed_stroke(path))
+
+        def nodes(contours):
+            return sorted((round(x, 3), round(y, 3)) for contour in contours
+                          for _, points in contour for x, y in points[:3])
+        for a, b in zip(nodes(there), nodes(back)):
+            self.assertAlmostEqual(a[0], b[0], 2)
+            self.assertAlmostEqual(a[1], b[1], 2)
+
+    def test_curve_type_follows_the_master_until_the_path_has_its_own(self):
+        master = types.SimpleNamespace(userData={}, italicAngle=0)
+        self.assertEqual(bridge.master_defaults(master).curve, 'pen')
+        master.userData[bridge.MASTER_CURVE_KEY] = 'arc'
+        master.userData[bridge.MASTER_ARC_KEYS[1]] = 160
+        defaults = bridge.master_defaults(master)
+        path = self.slanted_oval(None, None)
+        self.assertEqual(bridge.arc_of(path, defaults), (110, 160))
+        self.assertNotEqual(bridge.curves_for_path(path, defaults),
+                            bridge.curves_for_path(path, bridge.StrokeDefaults()))
+        path.attributes[bridge.ARC_KEYS[0]] = 125
+        self.assertEqual(bridge.arc_of(path, defaults), (125, 160))
+        self.assertTrue(bridge.set_curve(path, 'pen'))
+        self.assertFalse(bridge.set_curve(path, 'pen'))
+        self.assertIsNone(bridge.arc_of(path, defaults))
+        self.assertTrue(bridge.set_curve(path, None))
+        self.assertNotIn(bridge.CURVE_KEY, path.attributes)
+
     def test_component_targets_follow_stroke_edges_in_both_windings(self):
         path = Path([Node(0, 0), Node(0, 200), Node(100, 200)])
         Layer([path])

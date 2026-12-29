@@ -136,6 +136,7 @@ class SelectorTests(unittest.TestCase):
             def _virtual_current(self, layer): return None, None
             def _show_stroke_row(self, *args): pass
             def _show_path_kind(self, *args): pass
+            def _show_curve(self, *args): pass
             def _show_virtual_tab(self, *args): self.called.append(('virtual', len(args)))
             def _show_node_tab(self, *args): self.called.append(('node', len(args)))
             def _show_caps_tab(self, *args): self.called.append(('caps', len(args)))
@@ -226,6 +227,8 @@ class SelectorTests(unittest.TestCase):
                    and node.name in names]
         namespace = {'glyph_enabled': lambda glyph: True, 'plain_fill': lambda path: False,
                      'stroke_width': lambda path: 40, 'stroke_height': lambda path: 40,
+                     'layer_defaults': lambda layer: None, 'arc_of': lambda path, defaults: None,
+                     'curve_override': lambda path: None, 'ARC_KEYS': (),
                      'has_width_override': lambda path: False,
                      'has_height_override': lambda path: False,
                      '_same': lambda values: True, 'enabled': lambda path: True,
@@ -272,6 +275,7 @@ class SelectorTests(unittest.TestCase):
             def _selected_paths(self, layer, selected=None): return []
             def _virtual_current(self, layer): return None, None
             def _show_path_kind(self, *args): pass
+            def _show_curve(self, *args): pass
             def _show_virtual_tab(self, *args): pass
         inspector = Inspector()
         namespace['_refresh_ui'](inspector)
@@ -597,6 +601,8 @@ class SelectorTests(unittest.TestCase):
         self.assertIn('InspectorGroup(', source)
         self.assertIn('PANEL_SIZE = (600, 129)', source)
         self.assertIn('group.pathKind = SegmentedButton(', source)
+        self.assertIn('group.curveType = SegmentedButton((208', source)
+        self.assertIn('def curveFromInspector_(self, sender):', source)
         for control in ('radiusLink', 'tensionLink', 'ratioLink'):
             self.assertIn('corner.' + control + ' = ImageButton(', source)
         self.assertIn('setTranslatesAutoresizingMaskIntoConstraints_(False)', source)
@@ -617,6 +623,50 @@ class SelectorTests(unittest.TestCase):
         assigned = {node.attr for node in attributes if isinstance(node.ctx, ast.Store)}
         used = {node.attr for node in attributes if isinstance(node.ctx, ast.Load)}
         self.assertFalse(used - assigned, used - assigned)
+
+    def test_settings_window_sets_the_curve_type_of_every_master(self):
+        module = ast.parse(PLUGIN.read_text())
+        window = next(node for node in module.body if isinstance(node, ast.ClassDef)
+                      and node.name == 'VariableStrokeSettings')
+        methods = [node for node in window.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ('_show_curve', 'curveEdited')]
+        namespace = {'CURVE_TYPES': ('pen', 'arc'), 'FULLNESS_RANGE': (50.0, 400.0),
+                     'MASTER_CURVE_KEY': 'curve', 'MASTER_ARC_KEYS': ('outer', 'inner'),
+                     'master_curve': lambda master: master.userData.get('curve', 'pen'),
+                     'master_fullness': lambda master: (master.userData.get('outer', 110.0),
+                                                        master.userData.get('inner', 140.0)),
+                     'Glyphs': types.SimpleNamespace(redraw=lambda: None)}
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(PLUGIN), 'exec'), namespace)
+
+        class Control:
+            def __init__(self, value): self.value = value
+            def get(self): return self.value
+            def set(self, value): self.value = value
+            def enable(self, value): self.enabled = value
+        masters = [types.SimpleNamespace(id=name, userData={}) for name in 'ab']
+        touched = []
+        window = types.SimpleNamespace(
+            _loading=False, font=types.SimpleNamespace(masters=masters),
+            _invalidate_master=touched.append,
+            w=types.SimpleNamespace(curve=Control(1), outer=Control('110'),
+                                    inner=Control('140')))
+        window._show_curve = lambda: namespace['_show_curve'](window)
+        edit = namespace['curveEdited']
+        edit(window, None)
+        self.assertEqual([master.userData for master in masters], [{'curve': 'arc'}] * 2)
+        self.assertEqual(touched, ['a', 'b'])
+        self.assertTrue(window.w.inner.enabled)
+        window.w.inner.value = '900%'
+        edit(window, None)
+        self.assertEqual(masters[1].userData, {'curve': 'arc', 'inner': 400.0})
+        window.w.inner.value = ''
+        edit(window, None)
+        self.assertEqual(masters[1].userData, {'curve': 'arc'})
+        self.assertEqual(window.w.inner.value, '140')
+        window.w.outer.value, window.w.curve.value = 'x', 0
+        edit(window, None)
+        self.assertEqual(masters[0].userData, {'curve': 'pen'})
+        self.assertFalse(window.w.outer.enabled)
 
     def test_panel_shows_one_tab_below_the_stroke_row(self):
         source = PLUGIN.read_text()
@@ -849,11 +899,12 @@ class StrokeResetTests(unittest.TestCase):
             'FOLD_ROUND_KEY', 'SHEAR_KEY', 'CORNER_ON_KEY', 'CORNER_KEY', 'CORNER_INNER_KEY',
             'CORNER_TENSION_KEY', 'CORNER_INNER_TENSION_KEY', 'CORNER_RATIO_KEY',
             'CORNER_INNER_RATIO_KEY', 'VIRTUAL_KEY', 'PATH_PROFILE_KEY', 'PROFILE_DATA_KEY',
-            'CROSSING_HOLES_KEY')
+            'CROSSING_HOLES_KEY', 'CURVE_KEY')
         self.calls = []
         self.namespace = {name: name for name in names}
         self.namespace.update({
             'CORNER_HANDLE_KEYS': ('handle-in', 'handle-out'),
+            'ARC_KEYS': ('arc-outer', 'arc-inner'),
             'CAP_HANDLE_KEYS': {'left': 'cap-handle'},
             'CAP_TANGENT_KEYS': {(False, 'left'): 'tangent'},
             '_MISSING': object(),

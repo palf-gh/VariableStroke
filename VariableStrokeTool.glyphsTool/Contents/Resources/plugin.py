@@ -37,7 +37,10 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            corner_on, corner_spec, corner_widgets, note_corner,
                            corner_linked, set_corner_linked, corner_side_key,
                            cut_angle, STROKE_WIDTH_KEY, SCALE_KEY, EXPORT_FILTER,
-                           enabled, plain_fill, set_plain_fill, stroke_width, scale, height_scale,
+                           enabled, plain_fill, set_plain_fill, CURVE_KEY, ARC_KEYS,
+                           MASTER_CURVE_KEY, MASTER_ARC_KEYS, FULLNESS_RANGE, curve_override,
+                           set_curve, arc_of, master_curve, master_fullness,
+                           stroke_width, scale, height_scale,
                            migrate_path, interpolate_layer,
                            convert_glyph, layer_state, LAYER_ITALIC_KEY,
                            expand_layer, generated, undo_disabled,
@@ -1186,7 +1189,7 @@ def _normalize_quietly(layer):
 _PATH_KEYS = (STROKE_WIDTH_KEY, STROKE_HEIGHT_KEY, CAP_START_KEY, CAP_END_KEY,
               CAP_START_ANGLE_KEY, CAP_END_ANGLE_KEY, CAP_START_CURVE_KEY,
               CAP_END_CURVE_KEY, CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY, VIRTUAL_KEY,
-              CROSSING_HOLES_KEY) + tuple(CAP_TANGENT_KEYS.values())
+              CROSSING_HOLES_KEY, CURVE_KEY) + ARC_KEYS + tuple(CAP_TANGENT_KEYS.values())
 _NODE_KEYS = (SCALE_KEY, HEIGHT_SCALE_KEY, OFFSET_KEY, CORNER_OFFSET_LEFT_KEY,
               CORNER_OFFSET_RIGHT_KEY) + CORNER_HANDLE_KEYS + (ROTATION_KEY, WIDTH_KEY,
               CORNER_ON_KEY, CORNER_KEY, CORNER_INNER_KEY,
@@ -1204,6 +1207,10 @@ AFTER_FIELDS = {'scaleAfter': AFTER_SCALE_KEY, 'heightScaleAfter': AFTER_HEIGHT_
 # Cap fields of the angle the outline leaves each cap corner along: (at end, side).
 TANGENT_FIELDS = {'startLeftTangent': (False, 'left'), 'startRightTangent': (False, 'right'),
                   'endLeftTangent': (True, 'left'), 'endRightTangent': (True, 'right')}
+# Path fields of how full arcs are outside and inside a bend.
+ARC_FIELDS = dict(zip(('arcOuter', 'arcInner'), ARC_KEYS))
+# The curve types in the order the settings window and the panel list them.
+CURVE_TYPES = ('pen', 'arc')
 NODE_FIELDS = ('scale', 'heightScale', 'offset', 'rotation', 'bevelAngle', 'miterLimit',
                'foldRound', 'shear') + \
     tuple(CORNER_FIELDS) + tuple(AFTER_FIELDS)
@@ -1369,6 +1376,9 @@ def _parse_field(name, text):
         return value if math.isfinite(value) and 0 < value < 10000 else None
     if name in ('rotation', 'bevelAngle') or name in TANGENT_FIELDS:
         return value % 180.0 if math.isfinite(value) else None
+    if name in ARC_FIELDS:
+        low, high = FULLNESS_RANGE
+        return max(low, min(high, value)) if math.isfinite(value) else None
     if name == 'miterLimit':
         return value if math.isfinite(value) and 0 <= value < 1000 else None
     if name == 'foldRound':
@@ -1397,6 +1407,13 @@ def _apply_field(name, value, paths, nodes):
     elif name == 'height':
         for path in paths:
             path.attributes[STROKE_HEIGHT_KEY] = value
+    elif name in ARC_FIELDS:
+        # Empty: the default fullness.
+        for path in paths:
+            if value is None:
+                _drop(path.attributes, (ARC_FIELDS[name],))
+            else:
+                path.attributes[ARC_FIELDS[name]] = value
     elif name == 'miterLimit':
         # A limit makes the corner a miter cut off beyond it; empty: a plain miter.
         for node in nodes:
@@ -1495,6 +1512,9 @@ def _field_is(name, value, paths, nodes):
     if name in ('width', 'height'):
         key = STROKE_WIDTH_KEY if name == 'width' else STROKE_HEIGHT_KEY
         return all(path.attributes.get(key) == value for path in paths)
+    if name in ARC_FIELDS:
+        return all(_number_or_none(path.attributes.get(ARC_FIELDS[name])) == value
+                   for path in paths)
     if name in HOLE_FIELDS:
         return all((_hole_values(path) or {}).get(HOLE_FIELDS[name]) == value
                    for path in paths)
@@ -1570,6 +1590,7 @@ _RESET_GROUPS = (
     ('virtual', 'Virtual nodes', '仮想ノード', (VIRTUAL_KEY,), ()),
     ('profile', 'Width profile', '線幅プロファイル', (PATH_PROFILE_KEY, PROFILE_DATA_KEY), ()),
     ('holes', 'Crossing holes', '交差の穴', (CROSSING_HOLES_KEY,), ()),
+    ('curve', 'Curve type', '曲線タイプ', (CURVE_KEY,) + ARC_KEYS, ()),
 )
 _RESET_PATH_KEYS = tuple(dict.fromkeys(
     key for _, _, _, path_keys, _ in _RESET_GROUPS for key in path_keys))
@@ -2450,8 +2471,8 @@ class VariableStrokeSettings(object):
 
     def __init__(self):
         self.font = None
-        self.w = FloatingWindow((600, 270), _loc('Variable Stroke Settings', '可変ストローク設定'),
-                                minSize=(520, 200))
+        self.w = FloatingWindow((600, 310), _loc('Variable Stroke Settings', '可変ストローク設定'),
+                                minSize=(520, 240))
         self.w.note = TextBox((12, 10, -12, 50), _loc(
             'Paths without their own width use the default of their master. '
             'Empty height = 40 units. Lowercase glyphs use the lowercase width and '
@@ -2460,7 +2481,22 @@ class VariableStrokeSettings(object):
             '高さが空欄なら40ユニット。小文字のグリフは小文字幅・小文字高さに従い、'
             '空欄なら既定幅・既定高さと同じです。角度で幅と高さの軸を回転します。'),
             sizeStyle='small')
-        self.w.masters = List((12, 64, -12, -44), [], columnDescriptions=[
+        # One choice for the font, stored in every master.
+        self.w.curveLabel = TextBox((12, 68, 70, 14), _loc('Curves', '曲線タイプ'),
+                                    sizeStyle='small')
+        self.w.curve = PopUpButton((84, 65, 236, 20), [
+            _loc('Pen: the edge of the nib', 'ペン：ペン先がなぞる輪郭'),
+            _loc('Arc: tension of the centerline', '円弧：中心線の張りに合わせる')],
+            callback=self.curveEdited, sizeStyle='small')
+        self.w.outerLabel = TextBox((334, 68, 84, 14), _loc('Fullness: out', '円弧の張り 外'),
+                                    sizeStyle='small')
+        self.w.outer = EditText((418, 65, 44, 19), sizeStyle='small', continuous=False,
+                                callback=self.curveEdited)
+        self.w.innerLabel = TextBox((472, 68, 18, 14), _loc('in', '内'), sizeStyle='small')
+        self.w.inner = EditText((490, 65, 44, 19), sizeStyle='small', continuous=False,
+                                callback=self.curveEdited)
+        self.w.arcUnit = TextBox((538, 68, 14, 14), '%', sizeStyle='small')
+        self.w.masters = List((12, 96, -12, -44), [], columnDescriptions=[
             {'title': _loc('Master', 'マスター'), 'key': 'name', 'editable': False},
             {'title': _loc('Width', '既定幅'), 'key': 'width', 'editable': True, 'width': 70},
             {'title': _loc('Height', '既定高さ'), 'key': 'height', 'editable': True, 'width': 70},
@@ -2506,8 +2542,51 @@ class VariableStrokeSettings(object):
                              'angle': '%g' % master_default_angle(master),
                              'id': master.id})
             self.w.masters.set(rows)
+            self._show_curve()
         finally:
             self._loading = False
+
+    def _show_curve(self):
+        masters = list(self.font.masters) if self.font else []
+        master = masters[0] if masters else None
+        kind = master_curve(master)
+        self.w.curve.set(CURVE_TYPES.index(kind))
+        self.w.curve.enable(master is not None)
+        for field, value in zip((self.w.outer, self.w.inner), master_fullness(master)):
+            field.set('%g' % value)
+            field.enable(master is not None and kind == 'arc')
+
+    def curveEdited(self, sender):
+        if self._loading or self.font is None or not len(self.font.masters):
+            return
+        kind = CURVE_TYPES[self.w.curve.get()]
+        low, high = FULLNESS_RANGE
+        for master in self.font.masters:
+            changed = master_curve(master) != kind
+            if changed:
+                master.userData[MASTER_CURVE_KEY] = kind
+            for key, field, current in zip(MASTER_ARC_KEYS, (self.w.outer, self.w.inner),
+                                           master_fullness(master)):
+                text = str(field.get() or '').strip().rstrip('%')
+                try:
+                    value = min(high, max(low, float(text))) if text else None
+                except ValueError:
+                    continue
+                if value is None or value != value:  # empty: the built-in default
+                    if master.userData.get(key) is not None:
+                        del master.userData[key]
+                        changed = True
+                elif abs(value - current) > 1e-9:
+                    master.userData[key] = value
+                    changed = True
+            if changed:
+                self._invalidate_master(master.id)
+        self._loading = True
+        try:
+            self._show_curve()
+        finally:
+            self._loading = False
+        Glyphs.redraw()
 
     def edited(self, sender):
         if self._loading or self.font is None:
@@ -2915,6 +2994,32 @@ class VariableStrokeTool(SelectTool):
             'The same path in every master follows. Stroke settings are kept.',
             '選択したパスを、描いた形のまま塗ります。ストロークの輪郭は作りません。'
             '同じ形のパスは全マスターで揃います。ストロークの設定は残ります。'))
+        group.curveLabel = TextBox((176, 36, 30, 14), _loc('Curve', '曲線'), sizeStyle='small')
+        group.curveType = SegmentedButton((208, 32, 144, 20),
+                                          [{'title': _loc('Default', '既定')},
+                                           {'title': _loc('Pen', 'ペン')},
+                                           {'title': _loc('Arc', '円弧')}],
+                                          callback=self.curveFromInspector_,
+                                          sizeStyle='small')
+        group.curveType.getNSSegmentedButton().setToolTip_(_loc(
+            'Pen: the edge a nib of this width and height sweeps. Arc: both edges bend with '
+            'the tension of the centerline. Default: as set in Variable Stroke Settings. '
+            'The same path in every master follows.',
+            'ペン：幅と高さのペン先がなぞる輪郭。円弧：中心線のカーブの張りを両側の輪郭に写します。'
+            '既定：可変ストローク設定に従います。同じ形のパスは全マスターで揃います。'))
+        group.arcOuterLabel = TextBox((364, 36, 48, 14), _loc('Full. out', '張り 外'),
+                                      sizeStyle='small')
+        group.arcOuterField = SteppingEditText((412, 32, 43, 19), sizeStyle='small')
+        group.arcInnerLabel = TextBox((463, 36, 18, 14), _loc('in', '内'), sizeStyle='small')
+        group.arcInnerField = SteppingEditText((482, 32, 43, 19), sizeStyle='small')
+        group.arcUnit = TextBox((528, 36, 12, 14), '%', sizeStyle='small')
+        for field in (group.arcOuterField, group.arcInnerField):
+            field.getNSTextField().setToolTip_(_loc(
+                'Outside and inside of a bend. 100: the tension of the centerline. Higher: '
+                'flatter at the nodes, fuller shoulders. Lower: pointed at the nodes. '
+                'Empty: the default.',
+                'カーブの外側と内側。100 で中心線と同じ張り。大きいほどノード付近がゆるやかで'
+                '肩が張り、小さいほどノード付近が尖ります。空欄で既定値に戻ります。'))
         group.sampleStatus = TextBox((6, TAB_TOP+6, -6, 20), '', sizeStyle='small')
 
         node = group.nodeTab = Group((0, TAB_TOP, -0, 72))
@@ -3220,6 +3325,7 @@ class VariableStrokeTool(SelectTool):
         self._shown = {}  # text each field showed after the last refresh
         # Hidden tabs drop out of the Tab key loop by themselves.
         fields = [('width', group.widthField), ('height', group.heightField),
+                  ('arcOuter', group.arcOuterField), ('arcInner', group.arcInnerField),
                   ('scale', node.scaleField), ('heightScale', node.heightScaleField),
                   ('offset', node.offsetField), ('rotation', node.rotationField),
                   ('bevelAngle', node.bevelAngleField),
@@ -4073,7 +4179,11 @@ class VariableStrokeTool(SelectTool):
         selected_paths = self._selected_paths(layer, selected) if layer else []
         selected_targets = any(enabled(path) for path in selected_paths)
         path_kinds = tuple(plain_fill(path) for path in selected_paths)
-        ui_state = (tab, stroke, details, selected_targets, path_kinds,
+        defaults = layer_defaults(layer) if paths and active else None
+        curves = tuple((curve_override(path), arc_of(path, defaults)) +
+                       tuple(path.attributes.get(key) is not None for key in ARC_KEYS)
+                       for path in paths if defaults is not None and enabled(path))
+        ui_state = (tab, stroke, details, selected_targets, path_kinds, curves,
                     self._sampling, self._sample_error)
         if ui_state == self._last_ui_state:
             return
@@ -4083,6 +4193,7 @@ class VariableStrokeTool(SelectTool):
         try:
             self._show_stroke_row(group, layer, active, editable, stroke)
             self._show_path_kind(group, active, path_kinds)
+            self._show_curve(group, curves)
             if tab == 'component':
                 self._show_component_tab(group.componentTab, layer, component_target, component_specs, names)
             elif tab == 'virtual':
@@ -4198,6 +4309,25 @@ class VariableStrokeTool(SelectTool):
             group.pathKind.set(0)
         else:
             group.pathKind.getNSSegmentedButton().setSelectedSegment_(-1)
+
+    @objc.python_method
+    def _show_curve(self, group, curves):
+        """The curve type of the target strokes and, for arcs, how full they are."""
+        kinds = {curve[0] for curve in curves}
+        group.curveType.enable(bool(curves))
+        if len(kinds) == 1:
+            kind = next(iter(kinds))
+            group.curveType.set(0 if kind is None else 1 + CURVE_TYPES.index(kind))
+        else:
+            group.curveType.getNSSegmentedButton().setSelectedSegment_(-1)
+        arcs = [curve for curve in curves if curve[1] is not None]
+        for which, field in enumerate((group.arcOuterField, group.arcInnerField)):
+            values = [curve[1][which] for curve in arcs]
+            field.enable(bool(arcs))
+            field.set(('%g' % round(values[0], 2)) if _same(values) else '')
+            field.getNSTextField().setTextColor_(
+                NSColor.labelColor() if any(curve[2 + which] for curve in arcs)
+                else NSColor.secondaryLabelColor())
 
     @objc.python_method
     def _show_stroke_row(self, group, layer, active, editable, stroke):
@@ -4477,6 +4607,26 @@ class VariableStrokeTool(SelectTool):
         self._refresh_ui()
         self._redraw()
 
+    def curveFromInspector_(self, sender):
+        """Draw the target strokes with the default, pen or arc curves, in every
+        master with the same path."""
+        if self._updating_ui or sender.get() not in (0, 1, 2):
+            return
+        kind = ((None,) + CURVE_TYPES)[sender.get()]
+        for path in self._edit_paths(self._layer()):
+            for other_layer, other in self._virtual_siblings(path):
+                other_layer.beginChanges()
+                try:
+                    changed = set_curve(other, kind)
+                finally:
+                    other_layer.endChanges()
+                if changed:
+                    _invalidate(other_layer, [other])
+        forget_interpolations()
+        self._last_ui_state = None
+        self._refresh_ui()
+        self._redraw()
+
     def toggleStroke_(self, sender):
         layer = self._layer()
         if layer is None:
@@ -4655,6 +4805,8 @@ class VariableStrokeTool(SelectTool):
         paths = self._edit_paths(layer)
         if name in HOLE_FIELDS:
             return [path for path in paths if path == self._hole_path], []
+        if name in ARC_FIELDS:
+            return [path for path in paths if arc_of(path) is not None], []
         if name in ('startAngle', 'endAngle') or name in TANGENT_FIELDS:
             return [path for path in paths if not path.closed], []
         if name in NODE_FIELDS:
@@ -4699,7 +4851,7 @@ class VariableStrokeTool(SelectTool):
         value = _parse_field(name, text)
         clear_scale = name in ('scale', 'heightScale', 'bevelAngle', 'miterLimit',
                                'foldRound', 'shear') + \
-            tuple(AFTER_FIELDS) + tuple(TANGENT_FIELDS) and not str(text).strip()
+            tuple(AFTER_FIELDS) + tuple(TANGENT_FIELDS) + tuple(ARC_FIELDS) and not str(text).strip()
         if not paths or (name in NODE_FIELDS and not nodes):
             return
         if commit and str(text) == self._shown.get(name):

@@ -2987,6 +2987,118 @@ def _optical_outer_curve(side):
         scale = 1 + (scale-1)*0.5
 
 
+def _smooth_ramp(value):
+    value = min(1.0, max(0.0, value))
+    return value*value*(3.0 - 2.0*value)
+
+
+def _tangent_shares(controls):
+    """(first handle, last handle, turn): both handles as shares of the way to
+    where the end tangents meet, and the angle between those in radians. None
+    when they do not meet ahead (a straight or S-shaped curve)."""
+    p0, p1, p2, p3 = controls
+    a, b, chord = sub(p1, p0), sub(p3, p2), sub(p3, p0)
+    ha, hb = length(a), length(b)
+    if ha < EPS or hb < EPS:
+        return None
+    a, b = unit(a), unit(b)
+    cross = a[0]*b[1] - a[1]*b[0]
+    if abs(cross) < 1e-6:
+        return None
+    reach0 = (chord[0]*b[1] - chord[1]*b[0]) / cross
+    reach1 = (a[0]*chord[1] - a[1]*chord[0]) / cross
+    if reach0 < EPS or reach1 < EPS:
+        return None
+    return ha/reach0, hb/reach1, math.atan2(cross, _dot(a, b))
+
+
+def _arc_side(side, fullness):
+    """Shape one side of a curve as an arc: with the tension the centerline was
+    drawn with, instead of the edge the nib sweeps.
+
+    The handles keep their directions and take the same share of the way to
+    where they meet as the centerline's do, so an elliptical centerline gets
+    elliptical edges, whatever the nib. `fullness` (outside of the bend,
+    inside) in percent then flattens the ends and turns harder between them.
+    Curves without one clear bend (nearly straight, S-shaped, close to a half
+    turn), rounded folds and width profiles keep the nib's edge; it fades in
+    towards them. Returns how much of the arc was used, 0-1."""
+    if side.kind != 'cubic' or side.target is not None or side._modulation is not None \
+            or _inflected(side.pts):
+        return 0.0
+    kind, controls = side.override_piece or side.piece()
+    if kind != 'cubic':
+        return 0.0
+    own = _tangent_shares(controls)
+    source = _tangent_shares(_cubic_interval(side.pts, side.ta, side.tb))
+    if own is None or source is None or own[2]*source[2] <= 0:
+        return 0.0
+    degrees = min(abs(math.degrees(own[2])), abs(math.degrees(source[2])))
+    most = max(abs(math.degrees(own[2])), abs(math.degrees(source[2])))
+    weight = _smooth_ramp((degrees - 8.0)/17.0) * _smooth_ramp((170.0 - most)/25.0)
+    if weight <= 0.0:
+        return 0.0
+    percent = fullness[1 if source[2]*side.sign > 0 else 0]
+    percent = 100.0 + (percent - 100.0)*_smooth_ramp(degrees/90.0)
+
+    def fuller(share):
+        share = min(0.95, max(0.05, share))
+        # An end's curvature goes with (1 - share) / share**2.
+        bend = (1.0 - share) / (share*share) * 100.0/percent
+        return (math.sqrt(1.0 + 4.0*bend) - 1.0) / (2.0*bend)
+    p0, p1, p2, p3 = controls
+    first = 1.0 + weight*(fuller(source[0])/own[0] - 1.0)
+    last = 1.0 + weight*(fuller(source[1])/own[1] - 1.0)
+    side.override_piece = ('cubic', (p0, add(p0, mul(sub(p1, p0), first)),
+                                     add(p3, mul(sub(p2, p3), last)), p3))
+    return weight
+
+
+def _even_node(before, after, weight):
+    """Slide the outline node between two arcs along its tangent until the
+    curvature changes there as it does on the centerline (not at all, for a
+    well drawn one). The handles stay, so the curves barely change, and an
+    extreme stays an extreme."""
+    if weight <= 0.0 or length(sub(before.end, after.start)) > 1e-6:
+        return
+    (_, a), (_, b) = before.override_piece, after.override_piece
+    back, ahead = sub(a[3], a[2]), sub(b[1], b[0])
+    if length(back) < EPS or length(ahead) < EPS or _dot(unit(back), unit(ahead)) < 0.9995:
+        return
+    u = unit(sub(b[1], a[2]))
+
+    def across(point, other):
+        return u[0]*(point[1]-other[1]) - u[1]*(point[0]-other[0])
+    d_in, d_out = across(a[1], a[3]), across(b[2], b[0])
+    source = _end_curvatures(('cubic', before.pts), ('cubic', after.pts))
+    if d_in*d_out <= 0 or source is None or source[0]*source[1] <= 0:
+        return
+    ratio = min(4.0, max(0.25, source[1]/source[0]))
+    share = math.sqrt(ratio * d_in/d_out)
+    share = min(0.8, max(0.2, share/(1.0 + share)))
+    span = _dot(sub(b[1], a[2]), u)
+    here = _dot(sub(a[3], a[2]), u)
+    point = add(a[3], mul(u, weight*(share*span - here)))
+    before.override_piece = ('cubic', a[:3] + (point,))
+    after.override_piece = ('cubic', (point,) + b[1:])
+    before.end = after.start = point
+
+
+def _finish_sides(sides, closed, arc):
+    """The last changes to the curves of one side before they are strung
+    together; `arc` is None for the nib's edge, or see _arc_side."""
+    for side in sides:
+        _fillet_side(side)
+        _optical_outer_curve(side)
+    if arc is None:
+        return
+    weights = [_arc_side(side, arc) for side in sides]
+    for k in range(len(sides) if closed else len(sides)-1):
+        following = (k+1) % len(sides)
+        if following != k:
+            _even_node(sides[k], sides[following], min(weights[k], weights[following]))
+
+
 def _reverse(pieces):
     return [(kind, tuple(reversed(points))) for kind, points in reversed(pieces)]
 
@@ -3611,7 +3723,7 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
                                 corners, left_map, right_map, left_breaks,
                                 right_breaks, left_smooths, right_smooths,
                                 report, edges, cap_start_curve, cap_end_curve, cap_out,
-                                bevels=None):
+                                bevels=None, arc=None):
     """Build each side from only the virtual nodes that affect that side."""
     slant = math.tan(math.radians(italic_angle or 0.0))
 
@@ -3669,7 +3781,9 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
     _apply_bevel_angles(lefts, left_widths, cut['left'])
     _apply_bevel_angles(rights, right_widths, cut['right'])
 
-    if edges is not None:
+    def report_edges():
+        if edges is None:
+            return
         left_edges = {node: lefts[k].start for k, node in enumerate(left_map[:len(lefts)])
                       if node is not None}
         right_edges = {node: rights[k].start for k, node in enumerate(right_map[:len(rights)])
@@ -3680,10 +3794,12 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
         for node in left_edges.keys() & right_edges.keys():
             edges[node] = (left_edges[node], right_edges[node])
 
+    report_edges()
+
     if closed:
-        for side in lefts + rights:
-            _fillet_side(side)
-            _optical_outer_curve(side)
+        _finish_sides(lefts, True, arc)
+        _finish_sides(rights, True, arc)
+        report_edges()
         outer = _side_contour(lefts, left_widths, True, joined=True, breaks=left_breaks,
                               zero=left_zero)
         inner = _reverse(_side_contour(rights, right_widths, True, joined=True,
@@ -3732,9 +3848,9 @@ def _independent_outline_curves(left_segments, right_segments, closed, cap_start
     if cap_end == 'ellipse':
         _place_ellipse_cap(lefts[-1], rights[-1], end_center, end_tangent,
                            lefts[-1].n1, True)
-    for side in lefts + rights:
-        _fillet_side(side)
-        _optical_outer_curve(side)
+    _finish_sides(lefts, False, arc)
+    _finish_sides(rights, False, arc)
+    report_edges()
     left = _side_contour(lefts, left_widths, False, joined=True, breaks=left_breaks,
                          zero=left_zero)
     right = _side_contour(rights, right_widths, False, joined=True, breaks=right_breaks,
@@ -4039,7 +4155,8 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
                    corner_radii=None, report=None, edges=None, breaks=(), smooth_virtuals=(),
                    right_segments=None, right_corner_radii=None, left_map=None, right_map=None,
                    right_smooth_virtuals=(), cap_start_curve=None, cap_end_curve=None,
-                   cap_out=None, bevels=None, right_bevels=None, fold_rounds=None):
+                   cap_out=None, bevels=None, right_bevels=None, fold_rounds=None,
+                   arc=None):
     """Return closed contours of ('line'|'cubic', control points) segments.
 
     Each segment is (kind, points, start, end[, modulation]) where start/end is a
@@ -4058,7 +4175,8 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
     bevel in another master: the masters keep one structure), or None. With
     `right_segments`, `right_bevels` index the original nodes, as
     `right_corner_radii` do. `fold_rounds` ({node index: factor}) scales
-    FOLD_ROUNDING at those nodes (see _trim_folds).
+    FOLD_ROUNDING at those nodes (see _trim_folds). `arc`, (outside, inside) in
+    percent, shapes the curves as arcs instead of by the nib (see _arc_side).
     """
     for style in (cap_start, cap_end):
         if style not in CAPS:
@@ -4072,7 +4190,7 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
             breaks.get('right', ()) if isinstance(breaks, dict) else breaks,
             smooth_virtuals, right_smooth_virtuals, report, edges,
             cap_start_curve, cap_end_curve, cap_out,
-            right_bevels if right_bevels is not None else bevels)
+            right_bevels if right_bevels is not None else bevels, arc)
     slant = math.tan(math.radians(italic_angle or 0.0))
     if isinstance(breaks, dict):
         left_breaks = set(breaks.get('left', ()))
@@ -4142,9 +4260,10 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
         _clip_folds(rights, lefts, cut['right'], fold_left, widths)
         if edges is not None:
             edges.update(_edge_map(lefts, rights, indices, True))
-        for side in lefts + rights:
-            _fillet_side(side)
-            _optical_outer_curve(side)
+        _finish_sides(lefts, True, arc)
+        _finish_sides(rights, True, arc)
+        if arc is not None and edges is not None:
+            edges.update(_edge_map(lefts, rights, indices, True))
         outer = _side_contour(lefts, widths, True, joined=True, breaks=left_breaks,
                               zero=left_zero)
         inner = _reverse(_side_contour(rights, widths, True, joined=True,
@@ -4195,9 +4314,10 @@ def outline_curves(segments, closed=False, cap_start='flat', cap_end='flat',
     if cap_end == 'ellipse':
         _place_ellipse_cap(lefts[-1], rights[-1], end_center, end_tangent,
                            last.n1, True)
-    for side in lefts + rights:
-        _fillet_side(side)
-        _optical_outer_curve(side)
+    _finish_sides(lefts, False, arc)
+    _finish_sides(rights, False, arc)
+    if arc is not None and edges is not None:
+        edges.update(_edge_map(lefts, rights, indices, False))
     left = _side_contour(lefts, widths, False, joined=True, breaks=left_breaks,
                          zero=left_zero)
     right = _side_contour(rights, widths, False, joined=True, breaks=right_breaks,

@@ -130,6 +130,20 @@ GLYPH_BEVELS_KEY = 'com.codex.VariableStroke.glyphHasBevels'
 # 'radius' instead. The joining is shared by the masters, the values each
 # master's own.
 CROSSING_HOLES_KEY = 'com.codex.VariableStroke.crossingHoles'
+# How the curves of a stroke's edges are made: 'pen', the edge the nib sweeps, or
+# 'arc', with the tension the centerline was drawn with (see _arc_side in the
+# core). A path without the key follows its master.
+CURVE_KEY = 'com.codex.VariableStroke.curve'
+MASTER_CURVE_KEY = 'com.codex.VariableStroke.defaultCurve'
+# How full arcs are outside and inside a bend, in % (100: as the centerline; more:
+# flatter at the nodes, rounder shoulders). Round letters of text faces are
+# fuller than ellipses, their counters more so than their outsides; the
+# defaults keep that order, held back so that slanted ovals do not get corners.
+ARC_KEYS = ('com.codex.VariableStroke.arcOuter', 'com.codex.VariableStroke.arcInner')
+MASTER_ARC_KEYS = ('com.codex.VariableStroke.defaultArcOuter',
+                   'com.codex.VariableStroke.defaultArcInner')
+DEFAULT_FULLNESS = (110.0, 140.0)
+FULLNESS_RANGE = (50.0, 400.0)
 GLYPH_CROSSINGS_KEY = 'com.codex.VariableStroke.glyphHasCrossings'
 GENERATED_KEY = 'com.codex.VariableStroke.generated'  # legacy in-layer outlines
 # Marks outlines this plugin produced, so they are never taken for centerlines
@@ -150,7 +164,7 @@ STROKE_COMPONENT_ANCHOR_KEY = 'com.codex.VariableStroke.componentAnchor'
 _STROKE_ATTRIBUTES = (STROKE_COMPONENTS_KEY, PATH_KEY, PLAIN_FILL_KEY, CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY,
                       CAP_END_ANGLE_KEY, CAP_START_CURVE_KEY, CAP_END_CURVE_KEY,
                       CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY, PROFILE_KEY,
-                      CROSSING_HOLES_KEY) + tuple(CAP_TANGENT_KEYS.values())
+                      CROSSING_HOLES_KEY, CURVE_KEY) + ARC_KEYS + tuple(CAP_TANGENT_KEYS.values())
 
 # Outline geometry is recomputed constantly (Glyphs' preview, handle drawing,
 # hit tests) for unchanged input, so results are kept by their exact input.
@@ -331,6 +345,51 @@ def set_plain_fill(path, plain):
     return True
 
 
+def _curve_of(store, key):
+    """'pen', 'arc' or None from a path's attributes or a master's userData."""
+    try:
+        value = store.get(key)
+    except AttributeError:
+        return None
+    return str(value) if value is not None and str(value) in ('pen', 'arc') else None
+
+
+def _fullness_of(store, keys, defaults):
+    low, high = FULLNESS_RANGE
+    result = []
+    for key, default in zip(keys, defaults):
+        try:
+            value = _number(store.get(key), default)
+        except AttributeError:
+            value = default
+        result.append(min(high, max(low, value)))
+    return tuple(result)
+
+
+def curve_override(path):
+    """The path's own curve type, or None when it follows its master."""
+    return _curve_of(path.attributes, CURVE_KEY)
+
+
+def set_curve(path, kind):
+    """Give a path its own curve type (None: the master's). True when it changed."""
+    if curve_override(path) == kind:
+        return False
+    if kind is None:
+        _pop(path.attributes, CURVE_KEY)
+    else:
+        path.attributes[CURVE_KEY] = kind
+    return True
+
+
+def arc_of(path, defaults=None):
+    """(outside, inside) fullness in % of a path drawn with arcs, or None for the pen."""
+    defaults = _resolve(defaults, path)
+    if (curve_override(path) or defaults.curve) != 'arc':
+        return None
+    return _fullness_of(path.attributes, ARC_KEYS, defaults.fullness)
+
+
 def generated(path):
     return flag(path.attributes.get(GENERATED_KEY))
 
@@ -365,11 +424,19 @@ def _blend_angles(values):
 class StrokeDefaults(object):
     """What a master contributes to its strokes."""
 
-    def __init__(self, width=DEFAULT_WIDTH, height=None, italic_angle=0.0, nib_angle=0.0):
+    def __init__(self, width=DEFAULT_WIDTH, height=None, italic_angle=0.0, nib_angle=0.0,
+                 curve='pen', fullness=DEFAULT_FULLNESS):
         self.width = width
         self.height = height  # None: same as the width
         self.italic_angle = italic_angle
         self.nib_angle = nib_angle
+        self.curve = curve
+        self.fullness = fullness
+
+    def key(self):
+        """Everything outlines take from the master, for caches."""
+        return (self.width, self.height, self.italic_angle, self.nib_angle, self.curve,
+                self.fullness)
 
 
 def master_default_width(master):
@@ -394,6 +461,16 @@ def master_default_angle(master):
         return float(master.userData.get(MASTER_ANGLE_KEY, 0.0)) % 180.0
     except (AttributeError, TypeError, ValueError):
         return 0.0
+
+
+def master_curve(master):
+    """How a master's strokes draw their curves: 'pen' (older fonts) or 'arc'."""
+    return _curve_of(getattr(master, 'userData', None), MASTER_CURVE_KEY) or 'pen'
+
+
+def master_fullness(master):
+    """(outside, inside) fullness of a master's arcs in % (see ARC_KEYS)."""
+    return _fullness_of(getattr(master, 'userData', None), MASTER_ARC_KEYS, DEFAULT_FULLNESS)
 
 
 def master_lowercase_width(master):
@@ -444,7 +521,8 @@ def master_defaults(master, lowercase=False):
         lc_width, lc_height = master_lowercase_width(master), master_lowercase_height(master)
         width = width if lc_width is None else lc_width
         height = height if lc_height is None else lc_height
-    return StrokeDefaults(width, height, angle, master_default_angle(master))
+    return StrokeDefaults(width, height, angle, master_default_angle(master),
+                          master_curve(master), master_fullness(master))
 
 
 def layer_master(layer):
@@ -2422,7 +2500,7 @@ def copy_stroke_settings(source, target):
     attributes[STROKE_HEIGHT_KEY] = source_height
     for key in (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_END_ANGLE_KEY,
                 CAP_START_CURVE_ON_KEY, CAP_END_CURVE_ON_KEY,
-                CROSSING_HOLES_KEY) + tuple(CAP_TANGENT_KEYS.values()):
+                CROSSING_HOLES_KEY, CURVE_KEY) + ARC_KEYS + tuple(CAP_TANGENT_KEYS.values()):
         if key in source.attributes:
             attributes[key] = source.attributes[key]
         else:
@@ -2876,7 +2954,7 @@ def _outline_fingerprint(path, defaults, items, hint=()):
         store = _described(_kept_store(_layer_of(path)))
     profile = path_profile(path)
     return (nodes, attributes, store, closed,
-            (defaults.width, defaults.height, defaults.italic_angle, defaults.nib_angle),
+            defaults.key(),
             None if profile is None else repr((profile['points'], profile.get('divisions'))),
             repr(corner_specs(path, items)), repr(bevel_specs(path, items)),
             crossing_spec(path), hint)
@@ -3180,8 +3258,9 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
             shears = tuple((k, source_shears[index]) for k, index in enumerate(node_map)
                            if index is not None and index < len(source_shears) and
                            source_shears[index] is not None) or None
+        arc = arc_of(path, defaults)
         segments = tuple(segments)
-        key = ('curves', segments, right_segments, closed, caps, angles, cap_curves,
+        key = ('curves', arc, segments, right_segments, closed, caps, angles, cap_curves,
                defaults.italic_angle, tuple(sorted(breaks['left'])),
                tuple(sorted(breaks['right'])), tuple(sorted(smooths)),
                tuple(sorted(right_smooths)) if independent else (),
@@ -3207,7 +3286,8 @@ def _gathered_outline(path, defaults, items, hint=(), base_only=False, detect=Fa
                                   cap_end_curve=cap_curves[1], cap_out=cap_points,
                                   bevels=None if independent else bevels,
                                   right_bevels=bevels if independent else None,
-                                  fold_rounds=dict(fold_rounds) if fold_rounds else None)
+                                  fold_rounds=dict(fold_rounds) if fold_rounds else None,
+                                  arc=arc)
         if shears:
             frames = _node_frames(source_segments if independent else segments, closed)
             contours = shear_outline_vertices(
@@ -4584,7 +4664,7 @@ def _source_record(glyph, layer_id, glyph_key=None):
                 return _SOURCE_OUTLINES[key]
     record = None
     if source is not None:
-        paths = []
+        paths, defaults = [], layer_defaults(source)
         for path in list(source.paths):
             attributes = {name: path.attributes[name] for name in _STROKE_ATTRIBUTES
                           if path.attributes.get(name) is not None}
@@ -4600,9 +4680,10 @@ def _source_record(glyph, layer_id, glyph_key=None):
                 'plain_fill': plain_fill(path),
                 'attributes': attributes,
                 'cap_curves': (cap_curve_of(path, False), cap_curve_of(path, True)),
+                'arc': arc_of(path, defaults),
                 'virtual': virtual_nodes(path), 'profile': path_profile(path)})
         # (The id keys the outlines and values read from it: it marks the content too.)
-        record = {'id': (str(layer_id), content), 'defaults': layer_defaults(source),
+        record = {'id': (str(layer_id), content), 'defaults': defaults,
                   'paths': paths}
     if key is not None:
         _remember(_SOURCE_OUTLINES, _SOURCE_OUTLINES_SIZE, key, record)
@@ -4762,6 +4843,14 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
                     [sum(factor * controls[j][point][axis]
                          for j, (_, _, factor) in enumerate(others))
                      for axis in (0, 1)] for point in (0, 1)]
+        # Resolved here: the instance's own master may differ from its sources.
+        arcs = [(other['arc'], factor) for _, other, factor in others]
+        if any(arc is not None for arc, _ in arcs):
+            path.attributes[CURVE_KEY] = 'arc'
+            for which, key in enumerate(ARC_KEYS):
+                path.attributes[key] = sum(
+                    factor * (DEFAULT_FULLNESS if arc is None else arc)[which]
+                    for arc, factor in arcs)
         virtual_sources = [(other['virtual'], factor) for _, other, factor in others]
         if virtual_sources and all(
                 [(spec['id'], spec['segment'], spec['mode'], spec['side'],
@@ -5056,8 +5145,7 @@ def _glyph_signature(glyph):
         layers.append((getattr(layer, 'layerId', None), getattr(layer, 'associatedMasterId', None),
                        getattr(layer, 'name', None),
                        _stored(layer, 'attributes'), _stored(layer, 'userData'),
-                       (defaults.width, defaults.height, defaults.italic_angle,
-                        defaults.nib_angle),
+                       defaults.key(),
                        tuple(_shape_signature(shape) for shape in list(layer.shapes))))
     contents = (getattr(glyph, 'name', None), _stored(glyph, 'userData'), tuple(layers))
     return hashlib.blake2b(repr(contents).encode('utf-8', 'surrogatepass'),
