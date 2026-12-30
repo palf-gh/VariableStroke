@@ -469,6 +469,71 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(fit(part, (0, 0), (120, 0), ('line', [(0, 0), (-900, 90)])))  # no corner
         self.assertIsNone(fit(part[::-1], (0, 0), (120, 0), ('line', [(0, 0), (0, 500)])))
 
+    def slab_cap(self, width=120):
+        """SERIF on both sides of a square end, joined along the cut."""
+        left = self.SERIF[:-1]
+        right = [((width - x, y), kind) for (x, y), kind in reversed(left)]
+        return left + [(right[0][0], 'line')] + right[1:-3] + [
+            (right[-3][0], 'offcurve'), (right[-2][0], 'offcurve'), (right[-1][0], 'curve')]
+
+    def test_cap_on_a_square_end_stays_as_drawn(self):
+        cap = self.slab_cap()
+        placed, start, end = bridge.fit_cap_on_cut(
+            cap, (0, 0), (120, 0), ('line', [(0, 0), (0, 500)]), ('line', [(120, 0), (120, 500)]))
+        self.assert_points(placed, [point for point, _ in cap])
+        self.assert_points(start + end, [(0, 24), (0, 500), (120, 24), (120, 500)])
+
+    def test_cap_on_a_curved_stroke_follows_both_edges_without_bending_them(self):
+        # A short falling stroke: both edges bend to the left below the cut.
+        cap = self.slab_cap()
+        edges = ([(0, 0), (0, 80), (-10, 150), (-45, 190)],
+                 [(120, 0), (115, 100), (50, 160), (16, 190)])
+        placed, *rests = bridge.fit_cap_on_cut(
+            cap, (0, 0), (120, 0), ('cubic', edges[0]), ('cubic', edges[1]))
+        for edge, rest, joint, handle in zip(edges, rests, (placed[0], placed[-1]),
+                                             (placed[1], placed[-2])):
+            self.assertAlmostEqual(joint[1], 24)
+            self.assert_points([rest[0], rest[-1]], [joint, edge[-1]])
+            for share in (0.25, 0.5, 0.75):
+                point = bridge.cubic(*rest, share)
+                self.assertLess(min(math.dist(point, bridge.cubic(*edge, i / 4000))
+                                    for i in range(4001)), 0.05)
+            # The joint is smooth: the part leaves on the line the edge arrives on.
+            a, b = bridge.sub(handle, joint), bridge.sub(joint, rest[1])
+            self.assertAlmostEqual((a[0] * b[1] - a[1] * b[0]) / math.hypot(*a) / math.hypot(*b), 0)
+        # The inner edge recedes, so its slab stays; the outer one leans out.
+        drawn = [point for point, _ in cap]
+        moved = [b[0] - a[0] for a, b in zip(drawn, placed)]
+        self.assertTrue(-1 < moved[3] <= 0)
+        self.assertTrue(all(abs(d - moved[3]) < 1e-6 for d in moved[3:10]))
+        self.assertTrue(all(abs(d) < 1e-6 for d in moved[10:17]))
+
+    def test_cap_replaces_both_corners_of_a_straight_slanted_stroke(self):
+        from unittest.mock import patch
+
+        part = [(point, Node(*point, kind)) for point, kind in self.slab_cap()]
+        for _, node in part:
+            node.smooth = False
+
+        def place(outline, node, point):
+            node.position.x, node.position.y = point
+        outline = Path([Node(0, 0), Node(120, 0), Node(220, 400), Node(100, 400)], closed=True)
+        first, second = outline.nodes[0], outline.nodes[1]
+        with patch.object(bridge, '_square_cap_part', return_value=part), \
+                patch.object(bridge, '_set_splice_handle', side_effect=place):
+            self.assertTrue(bridge._attach_cap_on_cut(None, {}, outline, first, second))
+        self.assertEqual(len(outline.nodes), 2 + len(part))
+        points = [bridge.xy(node) for node in outline.nodes]
+        self.assert_points([points[0], points[len(part) - 1]], [(6, 24), (126, 24)])
+        self.assertAlmostEqual(min(x for x, _ in points), -15)
+        self.assertAlmostEqual(max(y for _, y in points), 400)
+
+    def test_cap_that_starts_at_the_corners_is_left_to_glyphs(self):
+        ball = [((0, 0), 'line'), ((0, -60), 'offcurve'), ((60, -60), 'offcurve'),
+                ((60, 0), 'curve'), ((40, 0), 'line')]
+        self.assertIsNone(bridge.fit_cap_on_cut(
+            ball, (0, 0), (40, 0), ('line', [(0, 0), (9, 500)]), ('line', [(40, 0), (60, 500)])))
+
     def test_part_on_the_cut_takes_the_place_of_the_corner_at_both_sides(self):
         from unittest.mock import patch
 

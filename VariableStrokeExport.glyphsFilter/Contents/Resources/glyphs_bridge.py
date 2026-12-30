@@ -4149,6 +4149,77 @@ def _line_crossing(p, d, q, e):
     return (w[0] * e[1] - w[1] * e[0]) / det, (w[0] * d[1] - w[1] * d[0]) / det
 
 
+class _CutEdge(object):
+    """The outline piece `edge` that leaves a corner of a line end, measured from
+    the cut: (outward along the cut, depth into the ink)."""
+
+    def __init__(self, corner, out, edge):
+        self.corner, self.out = corner, out
+        self.kind, points = edge
+        far = [sub(p, corner) for p in points]
+        inward = (-out[1], out[0])
+        if sum(inward[0] * p[0] + inward[1] * p[1] for p in far[1:]) < 0:
+            inward = mul(inward, -1)
+        self.inward = inward
+        self.curve = [(p[0] * out[0] + p[1] * out[1],
+                       p[0] * inward[0] + p[1] * inward[1]) for p in far]
+
+    def split(self, depth):
+        """The edge cut in two where it first reaches `depth`, or None."""
+        if depth <= 0:
+            return _split_segment(self.kind, self.curve, 0.0)
+        low, steps = 0.0, 64
+        for step in range(1, steps + 1):
+            high = step / steps
+            if _split_segment(self.kind, self.curve, high)[0][-1][1] >= depth:
+                break
+            low = high
+        else:
+            return None
+        for _ in range(40):
+            middle = (low + high) / 2
+            if _split_segment(self.kind, self.curve, middle)[0][-1][1] < depth:
+                low = middle
+            else:
+                high = middle
+        return _split_segment(self.kind, self.curve, high) if high < 1 - 1e-6 else None
+
+    def lean(self, depth):
+        """How far outside the corner the edge is at `depth`; 0 when inside."""
+        pieces = self.split(max(0.0, depth))
+        return None if pieces is None else max(0.0, pieces[0][-1][0])
+
+    def join(self, drawn, count, shift):
+        """Seat the first piece of a part, `drawn[:count + 1]`, on the edge; the
+        part itself stands `shift` further out. Returns the piece's points and
+        the rest of the edge, or None."""
+        joining = add(drawn[count], (shift, 0))
+        if drawn[0][1] < 1e-3:  # starts at the corner itself
+            piece = [(0.0, 0.0)] + [add(p, (shift, 0)) for p in drawn[1:count + 1]]
+            return piece, self.curve
+        pieces = self.split(drawn[0][1])
+        if pieces is None:
+            return None
+        first, rest = pieces[0][-1], pieces[1]
+        if abs(first[0]) > 4 * first[1]:
+            return None  # the edge runs along the cut; there is no corner to dress
+        if count != 3:
+            return [first] + [add(p, (shift, 0)) for p in drawn[1:count]] + [joining], rest
+        leave, arrive = sub(drawn[1], drawn[0]), sub(drawn[2], drawn[3])
+        slant = mul(_piece_tangent((self.kind, pieces[0]), 1.0), -1)
+        square = _line_crossing(drawn[0], leave, drawn[3], arrive)
+        now = _line_crossing(first, slant, joining, arrive)
+        if (abs(leave[0]) < 0.2 * abs(leave[1]) and square and now
+                and min(square) > 0 and min(now) > 0):
+            # The same share of the way to where the two tangents meet.
+            leave, arrive = mul(slant, now[0] / square[0]), mul(arrive, now[1] / square[1])
+        return [first, add(first, leave), add(joining, arrive), joining], rest
+
+    def to_font(self, p):
+        return (self.corner[0] + p[0] * self.out[0] + p[1] * self.inward[0],
+                self.corner[1] + p[0] * self.out[1] + p[1] * self.inward[1])
+
+
 def fit_part_on_cut(part, corner, cut_end, edge):
     """Stand a corner component on the cut of a line end that is not square.
 
@@ -4172,65 +4243,64 @@ def fit_part_on_cut(part, corner, cut_end, edge):
     span = length(cut)
     if span < 1e-6 or not 0 <= -local[-1][0] < span:
         return None
-    out = mul(cut, -1 / span)
-    kind, points = edge
-    inward = (-out[1], out[0])
-    far = [sub(p, corner) for p in points]
-    if sum(inward[0] * p[0] + inward[1] * p[1] for p in far[1:]) < 0:
-        inward = mul(inward, -1)
-    # The edge in the part's own coordinates: (outward, depth).
-    curve = [(p[0] * out[0] + p[1] * out[1], p[0] * inward[0] + p[1] * inward[1]) for p in far]
-
-    def split(depth):
-        """The edge cut in two where it first reaches `depth`."""
-        if depth <= 0:
-            return 0.0, _split_segment(kind, curve, 0.0)
-        low, steps = 0.0, 64
-        for step in range(1, steps + 1):
-            high = step / steps
-            if _split_segment(kind, curve, high)[0][-1][1] >= depth:
-                break
-            low = high
-        else:
-            return None
-        for _ in range(40):
-            middle = (low + high) / 2
-            if _split_segment(kind, curve, middle)[0][-1][1] < depth:
-                low = middle
-            else:
-                high = middle
-        return high, _split_segment(kind, curve, high)
-
-    start = split(local[0][1])
-    joint = split(max(0.0, local[solid[1]][1]))
-    if start is None or joint is None or not 0 < start[0] < 1 - 1e-6:
+    side = _CutEdge(corner, mul(cut, -1 / span), edge)
+    shift = side.lean(local[solid[1]][1])
+    joint = None if shift is None else side.join(local, solid[1], shift)
+    if joint is None:
         return None
-    first, rest = start[1][0][-1], start[1][1]
-    if abs(first[0]) > 4 * first[1]:
-        return None  # the edge runs along the cut; there is no corner to dress
-    shift = max(0.0, joint[1][0][-1][0])
     placed = [(x + shift, y) for x, y in local]
-    placed[0], placed[-1] = first, local[-1]
-    if solid[1] == 3:
-        joining = placed[3]
-        leave, arrive = sub(local[1], local[0]), sub(local[2], local[3])
-        slant = _piece_tangent((kind, start[1][0]), True)
-        drawn = _line_crossing(local[0], leave, local[3], arrive)
-        now = _line_crossing(first, mul(slant, -1), joining, arrive)
-        if (abs(leave[0]) < 0.2 * abs(leave[1]) and drawn and now
-                and min(drawn) > 0 and min(now) > 0):
-            # The same share of the way to where the two tangents meet.
-            placed[1] = add(first, mul(slant, -now[0] / drawn[0]))
-            placed[2] = add(joining, mul(arrive, now[1] / drawn[1]))
+    placed[-1] = local[-1]
+    placed[:solid[1] + 1] = joint[0]
+    return [side.to_font(p) for p in placed], [side.to_font(p) for p in joint[1]]
+
+
+def fit_cap_on_cut(part, start, end, start_edge, end_edge):
+    """Stand a cap component on a line end whose edges are curved or slanted.
+
+    `part` lists (point, kind) as set on a square end of the same width: from one
+    edge (x = 0) to the other (x = width), y into the ink. The two edges leave the
+    corners `start` and `end`. The cap keeps its shape; the pieces that join the
+    edges follow them. A cap that runs straight along the cut also widens where
+    an edge leans outward (see fit_part_on_cut). Returns the placed points and
+    the rests of both edges, or None if the cap does not fit or needs nothing.
+    """
+    solid = [i for i, (_, kind) in enumerate(part) if kind != OFFCURVE]
+    if len(solid) < 3 or solid[0] != 0 or solid[-1] != len(part) - 1:
+        return None
+    cut = sub(end, start)
+    width = length(cut)
+    points = [point for point, _ in part]
+    if width < 1e-6 or abs(points[0][0]) > 1 or abs(points[-1][0] - width) > 1:
+        return None
+    if min(points[0][1], points[-1][1]) < -1 or max(points[0][1], points[-1][1]) < 1e-3:
+        return None  # both ends sit on the corners: Glyphs already sets it right
+    along = mul(cut, 1 / width)
+    sides = (_CutEdge(start, mul(along, -1), start_edge), _CutEdge(end, along, end_edge))
+    drawn = ([(-x, y) for x, y in points], [(x - width, y) for x, y in reversed(points)])
+    counts = (solid[1], len(part) - 1 - solid[-2])
+    # Only a straight run on the cut can take up a change of width.
+    bridge = next((i for i, j in zip(solid[1:], solid[2:-1]) if j == i + 1
+                   and max(abs(points[i][1]), abs(points[j][1])) < 0.5), None)
+    shifts, joints = [], []
+    for side, local, count in zip(sides, drawn, counts):
+        shift = 0.0 if bridge is None else side.lean(local[count][1])
+        joint = None if shift is None else side.join(local, count, shift)
+        if joint is None:
+            return None
+        shifts.append(shift)
+        joints.append(joint)
+    placed = []
+    for i, (x, y) in enumerate(points):
+        if bridge is None:
+            shift = 0.0
         else:
-            placed[1] = add(first, leave)
-            placed[2] = add(joining, arrive)
-
-    def back_to_font(p):
-        return (corner[0] + p[0] * out[0] + p[1] * inward[0],
-                corner[1] + p[0] * out[1] + p[1] * inward[1])
-
-    return [back_to_font(p) for p in placed], [back_to_font(p) for p in rest]
+            shift = -shifts[0] if i <= bridge else shifts[1]
+        # Depth is measured along the inward normal, the same for both corners.
+        placed.append(sides[0].to_font((-(x + shift), y)))
+    placed[:counts[0] + 1] = [sides[0].to_font(p) for p in joints[0][0]]
+    placed[len(part) - 1 - counts[1]:] = [sides[1].to_font(p) for p in reversed(joints[1][0])]
+    return (placed, [sides[0].to_font(p) for p in joints[0][1]],
+            [sides[1].to_font(p) for p in joints[1][1]])
 
 
 def _square_corner_part(layer, spec):
@@ -4238,34 +4308,126 @@ def _square_corner_part(layer, spec):
     from the vertical edge to the horizontal one: [(point, node)] or None."""
     from GlyphsApp import GSHint, CORNER
     size = 5000
-    square = GSPath()
-    for point in ((size, 0), (size, size), (0, size), (0, 0)):
-        square.nodes.append(GSNode(point, LINE))
-    square.closed = True
+    square = _scratch_path(((size, 0), (size, size), (0, size), (0, 0)))
     hint = GSHint()
     hint.type = CORNER
     hint.name = str(spec['name'])
     x, y = (abs(float(value)) / 100 for value in spec.get('scale', (100, 100)))
     hint.scale = (x, y)
+    hint.originNode = square.nodes[3]
+    return _decomposed_part(layer, hint, square, (0, size), (size, 0))
+
+
+def _square_cap_part(layer, spec, width):
+    """The cap component as Glyphs sets it on a square end `width` wide, from the
+    edge at x = 0 to the one at x = width: [(point, node)] or None."""
+    from GlyphsApp import GSHint, CAP
+    size = 5000
+    square = _scratch_path(((0, size), (0, 0), (width, 0), (width, size)))
     layer.shapes.append(square)
     try:
-        hint.originNode = square.nodes[3]
+        hint = GSHint.doubleCornerOfType_firstNode_secondNode_layer_(
+            CAP, square.nodes[1], square.nodes[2], layer)
+    finally:
+        layer.shapes.remove(square)
+    if hint is None:
+        return None
+    alignment, fit = stroke_component_options(spec, 'cap')
+    hint.name = str(spec['name'])
+    hint.options = (hint.options & ~15) | alignment | (8 if fit else 0)
+    hint.scale = tuple(float(value) / 100 for value in spec.get('scale', (100, 100)))
+    return _decomposed_part(layer, hint, square, (0, size), (width, size))
+
+
+def _scratch_path(points):
+    path = GSPath()
+    for point in points:
+        path.nodes.append(GSNode(point, LINE))
+    path.closed = True
+    return path
+
+
+def _decomposed_part(layer, hint, path, before, after):
+    """Apply `hint` to `path` on `layer`, leaving the layer as it was: the nodes
+    it put between the points `before` and `after`."""
+    layer.shapes.append(path)
+    try:
         layer.hints.append(hint)
         try:
-            if not square.decomposeCorner_(hint):
+            if not path.decomposeCorner_(hint):
                 return None
         finally:
             if hint in layer.hints:
                 layer.hints.remove(hint)
     finally:
-        layer.shapes.remove(square)
-    nodes = [(xy(node), node) for node in square.nodes]
-    top = [i for i, (p, _) in enumerate(nodes) if length(sub(p, (0, size))) < 1e-3]
+        layer.shapes.remove(path)
+    nodes = [(xy(node), node) for node in path.nodes]
+    # Glyphs may round the far points to its grid.
+    top = [i for i, (p, _) in enumerate(nodes) if length(sub(p, before)) < 1]
     if len(top) != 1:
         return None
     nodes = nodes[top[0] + 1:] + nodes[:top[0]]
-    end = [i for i, (p, _) in enumerate(nodes) if length(sub(p, (size, 0))) < 1e-3]
+    end = [i for i, (p, _) in enumerate(nodes) if length(sub(p, after)) < 1]
     return nodes[:end[0]] if len(end) == 1 and end[0] else None
+
+
+def _edge_from(walk):
+    """The nodes of the segment that leaves walk[0], or None."""
+    count = 3 if len(walk) > 1 and walk[1].type == OFFCURVE else 1
+    if len(walk) <= count + 1 or walk[count].type == OFFCURVE:
+        return None
+    return walk[:count + 1]
+
+
+def _edge_points(edge):
+    return 'cubic' if len(edge) == 4 else 'line', [xy(node) for node in edge]
+
+
+def _trim_edge(outline, edge, rest):
+    for node, point in zip(edge[1:-1], rest[1:-1]):
+        _set_splice_handle(outline, node, point)
+
+
+def _insert_part(outline, at, part, points, after_curve):
+    """Insert copies of the part's nodes, already in the outline's order."""
+    previous = after_curve
+    for offset, ((_, node), point) in enumerate(zip(part, points)):
+        new = GSNode(point, node.type)
+        if node.type != OFFCURVE:
+            new.type = CURVE if previous else LINE
+        new.smooth = bool(node.smooth)
+        previous = node.type == OFFCURVE
+        outline.nodes.insert(at + offset, new)
+        _set_splice_handle(outline, new, point)  # unrounded, as the rest
+
+
+def _attach_cap_on_cut(layer, spec, outline, first, second):
+    """Replace a straight line end by the cap, joined to curved or slanted edges.
+    `second` follows `first` in the outline."""
+    nodes = list(outline.nodes)
+    at = nodes.index(first)
+    walk = nodes[at:] + nodes[:at]
+    if len(walk) < 4 or walk[1] != second:
+        return False
+    start_edge = _edge_from(walk[:1] + walk[:0:-1])
+    end_edge = _edge_from(walk[1:] + walk[:1])
+    if start_edge is None or end_edge is None:
+        return False
+    start, end = xy(first), xy(second)
+    part = _square_cap_part(layer, spec, length(sub(end, start)))
+    if not part:
+        return False
+    fitted = fit_cap_on_cut([(point, node.type) for point, node in part], start, end,
+                            _edge_points(start_edge), _edge_points(end_edge))
+    if fitted is None:
+        return False
+    placed, start_rest, end_rest = fitted
+    _trim_edge(outline, start_edge, start_rest)
+    _trim_edge(outline, end_edge, end_rest)
+    _insert_part(outline, at, part, placed, len(start_edge) == 4)
+    outline.nodes.remove(first)
+    outline.nodes.remove(second)
+    return True
 
 
 def _attach_on_cut(layer, spec, outline, corner):
@@ -4285,9 +4447,8 @@ def _attach_on_cut(layer, spec, outline, corner):
                 # Another component's end may have been rounded off the cut.
                 abs(beside[0] * cut[1] - beside[1] * cut[0]) < length(cut)
                 and beside[0] * cut[0] + beside[1] * cut[1] > 0):
-            count = 3 if walk[1].type == OFFCURVE else 1
-            if len(walk) > count + 1 and walk[count].type != OFFCURVE:
-                edge = walk[:count + 1]
+            edge = _edge_from(walk)
+            if edge is not None:
                 # The part of the cut that is left beside another component.
                 limit = xy(walk[-1])
                 break
@@ -4297,28 +4458,14 @@ def _attach_on_cut(layer, spec, outline, corner):
     if not part:
         return False
     fitted = fit_part_on_cut([(point, node.type) for point, node in part], origin, limit,
-                             ('cubic' if len(edge) == 4 else 'line', [xy(node) for node in edge]))
+                             _edge_points(edge))
     if fitted is None:
         return False
     placed, rest = fitted
-    for node, point in zip(edge[1:-1], rest[1:-1]):
-        _set_splice_handle(outline, node, point)
-    fresh = []
-    for (_, node), point in zip(part, placed):
-        new = GSNode(point, node.type)
-        new.smooth = bool(node.smooth)
-        fresh.append(new)
+    _trim_edge(outline, edge, rest)
     if forward:
-        fresh.reverse()
-    solid = [i for i, node in enumerate(fresh) if node.type != OFFCURVE]
-    for i in solid:
-        if i:
-            fresh[i].type = CURVE if fresh[i - 1].type == OFFCURVE else LINE
-    fresh[0].type = LINE if forward or len(edge) == 2 else CURVE
-    points = placed[::-1] if forward else placed
-    for offset, node in enumerate(fresh):
-        outline.nodes.insert(at + offset, node)
-        _set_splice_handle(outline, node, points[offset])  # unrounded, as the rest
+        part, placed = part[::-1], placed[::-1]
+    _insert_part(outline, at, part, placed, not forward and len(edge) == 4)
     outline.nodes.remove(corner)
     return True
 
@@ -4345,6 +4492,9 @@ def _decompose_stroke_component(layer, spec, outline, first, second):
         if second is None and _attach_on_cut(layer, spec, outline, first):
             return
         alignment = 0  # no straight cut here; attach it the way Glyphs does
+    if (second is not None and fit and alignment != 4 and not flag(spec.get('smooth'))
+            and _attach_cap_on_cut(layer, spec, outline, first, second)):
+        return
     hint.options = (hint.options & ~15) | alignment | (8 if fit else 0)
     x, y = (float(value) / 100 for value in spec.get('scale', (100, 100)))
     # Both corner slots use the same horizontal convention in the inspector.
