@@ -1193,6 +1193,19 @@ class BridgeTests(unittest.TestCase):
         path.attributes[bridge.VIRTUAL_KEY] = [self.scaling_spec('whole', 50)]
         self.assertEqual(self.half_widths(path)[0.0], {10.0})
 
+    def test_nested_undo_guard_unwinds_partial_failure(self):
+        events = []
+        first = types.SimpleNamespace(disableUndoRegistration=lambda: events.append('off'),
+                                      enableUndoRegistration=lambda: events.append('on'))
+        def fail():
+            raise RuntimeError('manager unavailable')
+        second = types.SimpleNamespace(disableUndoRegistration=fail)
+        owner = types.SimpleNamespace(undoManager=lambda: first)
+        with self.assertRaises(RuntimeError):
+            with bridge.undo_disabled(owner, owner, types.SimpleNamespace(undoManager=lambda: second)):
+                self.fail('must not start writing')
+        self.assertEqual(events, ['off', 'on'])
+
     def test_virtual_bookkeeping_is_not_an_undo_step(self):
         recorded = []
 
@@ -3074,6 +3087,30 @@ class BridgeTests(unittest.TestCase):
         bridge.forget_interpolations()
         self.assertFalse(bridge.interpolate_layer(master(20), glyph, {'a': 1.0},
                                                   cache_key='k'))
+
+    def test_slider_resets_old_node_adjustments_on_plain_strokes(self):
+        def master(width):
+            return Layer([Path([Node(0, 0, width=width), Node(100, 0, width=width)])])
+        glyph = types.SimpleNamespace(layers={'a': master(20), 'b': master(60)},
+                                      userData={bridge.GLYPH_KEY: True})
+        layer = master(20)
+        node = layer.paths[0].nodes[0]
+        node.userData[bridge.CORNER_OFFSET_LEFT_KEY] = [12, 8]
+        node.userData[bridge.SHEAR_KEY] = 15
+        layer.paths[0].attributes[bridge.CROSSING_HOLES_KEY] = [{'corners': [1, 2]}]
+        bridge.interpolate_layer(layer, glyph, {'a': .7, 'b': .3})
+        self.assertEqual(node.userData[bridge.CORNER_OFFSET_LEFT_KEY], [0, 0])
+        self.assertNotIn(bridge.SHEAR_KEY, node.userData)
+        self.assertNotIn(bridge.CROSSING_HOLES_KEY, layer.paths[0].attributes)
+
+    def test_two_master_slider_matches_general_blend_and_rejects_mismatch(self):
+        a = [[('line', ((2, 3),)), ('curve', ((1, 2), (4, 5), (7, 8)))]]
+        b = [[('line', ((5, 9),)), ('curve', ((3, 8), (6, 2), (9, 1)))]]
+        for x in (-.25, 0, .23, .5, 1, 1.25):
+            pair = [(a, 1-x), (b, x)]
+            self.assertEqual(bridge._blend_contours(pair),
+                             bridge._blend_contours(pair + [(a, 0)]))
+        self.assertIsNone(bridge._blend_contours([(a, .5), ([b[0][:-1]], .5)]))
 
     def test_instance_outline_is_the_blend_of_master_outlines(self):
         def master(x, width):

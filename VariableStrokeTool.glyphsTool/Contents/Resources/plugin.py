@@ -43,11 +43,12 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            stroke_width, scale, height_scale,
                            migrate_path, interpolate_layer,
                            convert_glyph, layer_state, LAYER_ITALIC_KEY,
-                           expand_layer, generated, undo_disabled,
+                           expand_layer, _expansion_plan, generated, undo_disabled,
                            STROKE_COMPONENTS_KEY, stroke_component_options, stroke_component_targets,
                            stroke_component_specs, stroke_component_anchor,
                            stroke_component_can_cut, CUT_ALIGNMENT,
                            bind_stroke_component_anchors, generated_paths, flag,
+                           GENERATED_KEY, LEGACY_KEYS, LEGACY_HAIRLINE_KEY,
                            cleanup_legacy_layer, glyph_enabled, GLYPH_KEY, set_glyph_enabled,
                            normalize_layer, MASTER_WIDTH_KEY, master_default_width,
                            has_width_override, reset_width_overrides, STROKE_HEIGHT_KEY,
@@ -80,9 +81,6 @@ from glyphs_bridge import (PROFILE_KEY as PATH_PROFILE_KEY, PROFILE_DATA_KEY, pr
                            profile_node_factors, forget_profiles)
 from profile_editor import VariableStrokeProfileEditor, fill_popup, sorted_profiles
 from clipboard_export import svg_document, pdf_document
-import start_thumbnails
-import file_icon
-import file_preview
 from variable_stroke_core import (unit, sub, add, mul, length, outline_curves,
                                   cap_curve_coordinates,
                                   nib_edges, ellipse_nib_edges)
@@ -238,6 +236,43 @@ def _font_may_have_strokes(font):
     return known
 
 
+def _migration_checks(path):
+    """Only skip legacy work when the saved Glyphs source rules it out.
+    Packages are scanned one file at a time, without retaining glyph data."""
+    full = (True, True, True)
+    if not path:
+        return full
+    try:
+        path = str(path)
+        if path.endswith('.glyphspackage'):
+            folder = os.path.join(path, 'glyphs')
+            files = [os.path.join(folder, n) for n in os.listdir(folder)
+                     if n.endswith('.glyph')]
+            if not files:
+                return full
+        elif path.endswith('.glyphs'):
+            files = [path]
+        else:
+            return full
+        groups = ((GENERATED_KEY, LEGACY_HAIRLINE_KEY) + LEGACY_KEYS,
+                  (WIDTH_KEY,), (STROKE_COMPONENTS_KEY,))
+        needles = [tuple(k.encode() for k in group) for group in groups]
+        found = [False] * len(groups)
+        for filename in files:
+            with open(filename, 'rb') as handle:
+                data = handle.read()
+            if not data or b'\x00' in data or data.startswith(b'bplist'):
+                return full
+            for i, keys in enumerate(needles):
+                if not found[i]:
+                    found[i] = any(k in data for k in keys)
+            if all(found):
+                return full
+        return tuple(found)
+    except (OSError, TypeError):
+        return full
+
+
 def _prepare_skipped_strokes(font):
     """Have Glyphs prepare again the stroke layers of a font whose layers went
     through unprepared while it was opening."""
@@ -245,7 +280,9 @@ def _prepare_skipped_strokes(font):
         for layer in glyph.layers:
             paths = [path for path in layer.paths if enabled(path)]
             if paths:
-                _invalidate(layer, paths)
+                # Opening a document must not register edits for its redraw.
+                with undo_disabled(glyph):
+                    _invalidate(layer, paths)
 
 
 def _ensure_export_filter(font):
@@ -530,6 +567,90 @@ def _stroke_suffix(layer):
     return suffix
 
 
+_order_hooked = False
+
+
+def _order_paths(layer):
+    """Keep each outline group at its source shape index, including counters."""
+    state = glyph_enabled(layer.parent) if layer.parent is not None else None
+    plan = _expansion_plan(layer, state, upright=True)
+    if not plan:
+        return None
+    groups = {objc.pyobjc_id(source): outlines for source, outlines in plan}
+    rows = []
+    for shape in layer.shapes:
+        filled = NSBezierPath.bezierPath()
+        lines = NSBezierPath.bezierPath()
+        for part in groups.get(objc.pyobjc_id(shape), (shape,)):
+            closed = isinstance(part, GSComponent) or part.closed
+            path = part.bezierPath if closed else part.openBezierPath
+            if callable(path):
+                path = path()
+            if path is not None:
+                (filled if closed else lines).appendBezierPath_(path)
+        rows.append((filled, lines))
+    return rows
+
+
+def _draw_order_cell(cell, frame):
+    from AppKit import NSAffineTransform
+    rows = _order_paths(cell.objectValue())
+    if not rows:
+        return False
+    combined = NSBezierPath.bezierPath()
+    for filled, lines in rows:
+        combined.appendBezierPath_(filled)
+        combined.appendBezierPath_(lines)
+    (x, y), (w, h) = combined.bounds()
+    (left, bottom), (width, height) = frame
+    if min(w, h, width, height) <= 0:
+        return False
+    scale = 0.85 * min(width / w, height / h)
+    transform = NSAffineTransform.transform()
+    transform.translateXBy_yBy_(left + width / 2, bottom + height / 2)
+    transform.scaleXBy_yBy_(scale, -scale if cell.isFlipped() else scale)
+    transform.translateXBy_yBy_(-x - w / 2, -y - h / 2)
+    selected = cell.shapeIndex()
+    for index in sorted(range(len(rows)), key=lambda i: i == selected):
+        filled, lines = rows[index]
+        filled.transformUsingAffineTransform_(transform)
+        lines.transformUsingAffineTransform_(transform)
+        color = NSColor.labelColor()
+        if index != selected:
+            color = color.colorWithAlphaComponent_(0.23)
+        color.set()
+        filled.fill()
+        lines.setLineWidth_(1.0)
+        lines.stroke()
+    return True
+
+
+def _hook_shape_order():
+    global _order_hooked
+    if _order_hooked:
+        return
+    try:
+        cls = objc.lookUpClass('GSLayerPathsTableCell')
+    except objc.nosuchclass_error:
+        return  # ElementOrder may load after the tool.
+    name = b'drawInFrame:'
+    if not cls.instancesRespondToSelector_(name):
+        return
+    original = cls.instanceMethodForSelector_(name)
+
+    def draw(cell, frame):
+        try:
+            if _draw_order_cell(cell, frame):
+                return
+        except Exception:
+            print(traceback.format_exc())
+        original(cell, frame)
+
+    objc.classAddMethod(cls, name, objc.selector(draw, selector=name,
+                                                 signature=original.signature))
+    _order_hooked = True
+
+
 def _hook_compare_string():
     """Add the strokes' outline structure to -[GSLayer compareString], the text
     Glyphs compares to decide whether masters are compatible. Masters whose
@@ -559,66 +680,6 @@ def _hook_compare_string():
     objc.classAddMethod(cls, name, objc.selector(wrapper, selector=name,
                                                  signature=original.signature))
     _hooked_compare.append(True)
-
-
-def _expand_for_preview(layer, glyph, master):
-    """Turn the strokes of `layer`, a detached copy of `glyph`'s layer for
-    `master`, into outlines; True when it had any."""
-    state = glyph_enabled(glyph) if glyph.userData.get(GLYPH_KEY) is not None else None
-    if state is False:
-        return False
-    defaults = master_defaults(master, layer_is_lowercase(glyph.layers[master.id]))
-    return bool(expand_layer(layer, state, defaults))
-
-
-def _start_window_preview(font, stale_only=False):
-    """Write the stand-in Glyphs' start window shows for `font`'s file (see
-    start_thumbnails); with `stale_only`, only when it is missing or out of
-    date."""
-    try:
-        path = font.filepath
-    except Exception:
-        path = None
-    start_thumbnails.note_open(path)
-    if not path or (stale_only and start_thumbnails.cached_preview(path) is not None):
-        return
-    glyphs = [font.glyphs[name] for name in start_thumbnails.PREVIEW_GLYPHS]
-    if not any(glyph is not None and glyph_enabled(glyph) for glyph in glyphs):
-        start_thumbnails.forget_preview(path)  # no strokes: Glyphs' own preview is right
-        return
-    start_thumbnails.write_preview(font, path, _expand_for_preview, undo_disabled)
-
-
-def _file_icon(font, stale_only=False):
-    """Give `font`'s file the icon of its start window stand-in, or take ours
-    off when it has none (see file_icon); with `stale_only`, only when ours
-    is missing or older than the file."""
-    try:
-        path = font.filepath
-    except Exception:
-        path = None
-    if not path:
-        return
-    try:
-        file_icon.update(path, start_thumbnails.cached_preview(path), stale_only)
-    except Exception:
-        print(traceback.format_exc())
-
-
-def _file_preview(font, stale_only=False):
-    """Keep the picture Quick Look shows with `font`'s file: its start window
-    stand-in drawn large, or none when it has none (see file_preview); with
-    `stale_only`, only when the file has none for its contents."""
-    try:
-        path = font.filepath
-    except Exception:
-        path = None
-    if not path:
-        return
-    try:
-        file_preview.update(path, start_thumbnails.cached_preview(path), stale_only)
-    except Exception:
-        print(traceback.format_exc())
 
 
 # -[GSNode elementString] writes the node and the text of its userData into a
@@ -2074,8 +2135,8 @@ class VariableStrokeLayerProcessor(NSObject):
                     request.setObject_forKey_(cached[2], 'outlineLayer')
                 return
             defaults = master_defaults(_master_for(source), layer_is_lowercase(source))
-            outline = source.copy()
             with undo_disabled(glyph):
+                outline = source.copy()
                 # GSLayer.copy() detaches the layer from its glyph. Glyphs
                 # needs that parent to find and decompose corner and cap glyphs.
                 outline.setParent_(glyph)
@@ -2131,8 +2192,11 @@ class VariableStrokeLayerProcessor(NSObject):
                     'instance' if instance else 'interpolated brace/bracket'
                     if layer.userData.get(LAYER_STATE_KEY) is not None else 'master',
                     'main' if NSThread.isMainThread() else 'background')
-            expand_layer(layer, state, defaults, blends=instance, merge_fills=True,
-                         move_cache=None if instance else self._move_cache_for(layer))
+            # Prepared layers can share the editing glyph's undo manager.
+            # Do not leave undo targets pointing at temporary outline objects.
+            with undo_disabled(layer.parent):
+                expand_layer(layer, state, defaults, blends=instance, merge_fills=True,
+                             move_cache=None if instance else self._move_cache_for(layer))
         except Exception:
             print(traceback.format_exc())
         finally:
@@ -2152,6 +2216,10 @@ class VariableStrokeLayerProcessor(NSObject):
             return True, None
         if _known_without_strokes(glyph):
             return True, None
+        # Component-only CJK layers have no centerlines to interpolate.
+        # Their referenced glyphs receive their own callbacks.
+        if layer is None or not layer.paths:
+            return True, None
         # Instances in the preview, interpolation previews, virtual masters: carry
         # the ON state, stroke settings and blended values onto the new layer.
         try:
@@ -2162,8 +2230,14 @@ class VariableStrokeLayerProcessor(NSObject):
                                         for k, v in dict(interpolation).items())))
                 except Exception:
                     key = None
-                interpolate_layer(layer, glyph, interpolation, key,
-                                  glyph_key=None if key is None else key[:2])
+                # Preview interpolation writes path and node data even on cache
+                # hits. Never touch the editor's undo managers on export threads.
+                from contextlib import nullcontext
+                guard = (undo_disabled(glyph, getattr(layer, 'parent', None))
+                         if NSThread.isMainThread() else nullcontext())
+                with guard:
+                    interpolate_layer(layer, glyph, interpolation, key,
+                                      glyph_key=None if key is None else key[:2])
         except Exception:
             print(traceback.format_exc())
         return True, None
@@ -3405,6 +3479,7 @@ class VariableStrokeTool(SelectTool):
             print(traceback.format_exc())
         try:
             _hook_compare_string()
+            _hook_shape_order()
         except Exception:
             print(traceback.format_exc())
         title = _loc('Variable Stroke Settings…', '可変ストローク設定…')
@@ -3433,10 +3508,11 @@ class VariableStrokeTool(SelectTool):
             item.setTarget_(self)
             menu.append(item)
         for font in Glyphs.fonts:
-            self._cleanup_font(font)
-            _start_window_preview(font, stale_only=True)
-            _file_icon(font, stale_only=True)
-            _file_preview(font, stale_only=True)
+            try:
+                clean = not font.parent.isDocumentEdited()
+            except Exception:
+                clean = False
+            self._cleanup_font(font, from_disk=clean)
         self._sync_export()
 
     @objc.python_method
@@ -3470,22 +3546,32 @@ class VariableStrokeTool(SelectTool):
             return False
 
     @objc.python_method
-    def _cleanup_font(self, font):
-        # An earlier build stored outline paths in the layers; drop them once.
+    def _cleanup_font(self, font, from_disk=False):
+        # Newly opened files only. Existing documents may have unsaved edits.
+        cleanup, widths, anchors = (_migration_checks(font.filepath) if from_disk
+                                     else (True, True, True))
         for glyph in font.glyphs:
             if GLYPH_KEY not in glyph.userData:
                 continue
-            for layer in glyph.layers:
-                changed = cleanup_legacy_layer(layer)
-                for path in layer.paths:
-                    if enabled(path):
-                        changed = migrate_path(path) or changed
-                        changed = bind_stroke_component_anchors(path) or changed
-                if changed:
-                    _invalidate(layer)
-            if not glyph_enabled(glyph) and any(enabled(path) for layer in glyph.layers
-                                                for path in layer.paths):
-                set_glyph_enabled(glyph, False)
+            on = glyph_enabled(glyph)
+            if on and not (cleanup or widths or anchors):
+                continue
+            # Migration is startup bookkeeping, not a user edit.
+            with undo_disabled(glyph):
+                for layer in glyph.layers:
+                    changed = cleanup and cleanup_legacy_layer(layer)
+                    if widths or anchors:
+                        for path in layer.paths:
+                            if enabled(path):
+                                if widths:
+                                    changed = migrate_path(path) or changed
+                                if anchors:
+                                    changed = bind_stroke_component_anchors(path) or changed
+                    if changed:
+                        _invalidate(layer)
+                if not on and any(enabled(path) for layer in glyph.layers
+                                  for path in layer.paths):
+                    set_glyph_enabled(glyph, False)
 
     @objc.python_method
     def _show_settings(self):
@@ -3781,9 +3867,11 @@ class VariableStrokeTool(SelectTool):
         # layer scan and inspector refresh on every mouse event stalls drawing.
         if getattr(self, '_drag', None) is not None or self._moving_nodes:
             return  # mouseUp_ catches up once
-        # Instances can be added or replaced in Font Info without activating
-        # this tool again. Keep their filters in sync before the next export.
-        self._sync_export_filters()
+        # Font Info edits can replace instances without changing their count.
+        # Coalesce drag notifications, but always run a trailing check.
+        if not getattr(self, '_export_check_pending', False):
+            self._export_check_pending = True
+            self.performSelector_withObject_afterDelay_('deferredExportCheck:', None, 0.2)
         layer = None
         if not self._normalizing:
             self._normalizing = True
@@ -3848,6 +3936,10 @@ class VariableStrokeTool(SelectTool):
         except Exception:
             print(traceback.format_exc())
 
+    def deferredExportCheck_(self, sender):
+        self._export_check_pending = False
+        self._sync_export_filters()
+
     def deferredCompatibility_(self, sender):
         # Why masters are incompatible (Glyphs only says that they are): checked
         # once per edit for the glyph in the edit view, drawn by _draw_centerlines.
@@ -3874,15 +3966,13 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def _on_document_opened(self, notification=None):
+        try:
+            _hook_shape_order()
+        except Exception:
+            print(traceback.format_exc())
         forget_profiles()  # a new font may reuse a closed one's address
         try:
-            self._cleanup_font(notification.object().font)
-        except Exception:
-            pass
-        try:
-            _start_window_preview(notification.object().font, stale_only=True)
-            _file_icon(notification.object().font, stale_only=True)
-            _file_preview(notification.object().font, stale_only=True)
+            self._cleanup_font(notification.object().font, from_disk=True)
         except Exception:
             print(traceback.format_exc())
         self._sync_export()
@@ -3897,20 +3987,12 @@ class VariableStrokeTool(SelectTool):
             if font is not None:
                 _STROKE_FONTS.pop(objc.pyobjc_id(font), None)
                 _MAY_STROKE_FONTS.pop(objc.pyobjc_id(font), None)
-            url = document.fileURL() if document is not None else None
-            start_thumbnails.note_closed(url.path() if url is not None else None)
         except Exception:
             print(traceback.format_exc())
 
     @objc.python_method
     def _on_document_saved(self, notification=None):
         self._sync_export_filters()
-        try:
-            _start_window_preview(notification.object().font)
-            _file_icon(notification.object().font)
-            _file_preview(notification.object().font)
-        except Exception:
-            print(traceback.format_exc())
 
     @objc.python_method
     def _centerline(self, source):
@@ -6438,15 +6520,6 @@ class VariableStrokeTool(SelectTool):
         return __file__
 
 
-# Glyphs imports this file at launch but makes the tool (and calls start())
-# only once it needs it, e.g. when a font window opens; the start window shows
-# before that. So the hooks that do not need the tool go in now, and the
-# start window, which may have made its previews already, makes them again.
-try:
-    start_thumbnails.hook()
-    start_thumbnails.schedule_refresh()
-except Exception:
-    print(traceback.format_exc())
 try:
     _hook_node_description()
 except Exception:

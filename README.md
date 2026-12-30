@@ -241,38 +241,11 @@
 - クリップボードには PDF と SVG（1ユニット＝1ポイント）を入れます。Glyphs が書いた他アプリ向けの形式（PDF・SVG・EPS・AICB・画像）は置き換えます。
 - 可変ストロークツール以外のツール（選択ツールなど）でのコピーにも働きます。
 
-## スタートウィンドウのプレビュー
+## ファイルのプレビュー
 
-Glyphs のスタートウィンドウに並ぶ最近のファイルのプレビュー（「Ag」）にも、ストロークの輪郭が出ます。
+スタートウィンドウの「Ag」、Finder のアイコン、Quick Look は Glyphs と macOS の標準表示を使います。ファイルを開くときや保存するときに、プレビュー用のフォントを複製したり、画像やアイコンを拡張属性に書き込んだりしません。以前のバージョンで付けたカスタムアイコンは残る場合があります。
 
-- Glyphs はこのプレビューを、プラグインを読み込まない別のプログラムでファイルから直接描くため、そのままでは中心線しか出ません（閉じたパスは塗りつぶされ、開いたパスは出ません）。
-- そこで、ストロークのあるフォントを Glyphs で開いたときと保存したときに、A と g のストロークを輪郭にした控えのファイルを `~/Library/Caches/com.codex.VariableStroke/StartWindow` に書き出します。フォント本体のファイルは変更しません。
-- Glyphs がプレビューを作るとき、そのファイルの控えが最新なら（保存後にファイルが変わっていなければ）、控えのほうを描かせます。控えがない・古い場合は Glyphs 本来のプレビューのままです。
-- スタートウィンドウはプラグインの読み込みより前に一覧を作るため、読み込み後に一覧を作り直させます。開いているフォントは、保存の途中で控えが一時的に古く見えても控えを使います（保存の直後に書き直すため）。
-- A と g にストロークがないフォントでは何もしません。
-
-## Finder のアイコン
-
-Finder に出る .glyphs ファイルのアイコン（「Ag」）にも、ストロークの輪郭が出ます。
-
-- Finder のアイコンも、Glyphs の Quick Look 拡張がプラグインなしでファイルから直接描くため、そのままでは中心線しか出ません。この拡張は Glyphs の外で動くので、プラグインからは割り込めません。
-- そこで、Glyphs で開いたときと保存したときに、スタートウィンドウの控えを同じ Quick Look 拡張に描かせ、その画像をファイルのカスタムアイコンにします（Finder の「情報を見る」でアイコンを貼るのと同じです）。アイコンはファイルの拡張属性（`com.apple.ResourceFork` と `com.apple.FinderInfo`）に入り、フォントのデータは変わりません。プラグインが付けたアイコンには、印の拡張属性 `com.codex.VariableStroke.icon` を付けます。
-- A と g からストロークがなくなると、印のあるアイコンだけを外します。自分で貼ったカスタムアイコンには触りません。
-- `.glyphspackage` は対象外です。Glyphs の外でファイルを書き換えた場合は、次に Glyphs で開くか保存するまで古いアイコンのままです。git やクラウドへのコピーでは拡張属性が落ちるため、Glyphs 本来のアイコンに戻ります。
-- スペースキーで開く Quick Look のプレビューは、次の「Quick Look のプレビュー」を参照してください。
-
-## Quick Look のプレビュー
-
-Finder でスペースキーを押したときの Quick Look のプレビューにも、ストロークの輪郭が出ます。これには、別に Quick Look 拡張を入れる必要があります。
-
-```bash
-QuickLook/install.sh
-```
-
-- Glyphs で開いたときと保存したときに、スタートウィンドウの控え（A と g のストロークを輪郭にしたもの）を Glyphs の Quick Look 拡張に大きく描かせ、その PNG をファイルの拡張属性 `com.codex.VariableStroke.preview` に入れます。どの状態のファイルから作ったか（更新日時とサイズ）は `com.codex.VariableStroke.previewStamp` に書きます。フォントのデータは変わりません。
-- `QuickLook/install.sh` は、`VariableStroke Quick Look.app` をビルドして `~/Applications` に入れ、その Quick Look 拡張を登録します。同じ種類のファイルに拡張が複数あると Quick Look がどれを使うかは決まらないので、Glyphs 3／4 の Quick Look 拡張は使わない設定にします（`pluginkit -e ignore`）。この Mac だけで動く署名（ad-hoc）です。
-- 拡張は、PNG が今のファイルから作られたものなら、それを出します。PNG がない、または古い場合（A と g にストロークがない、プラグインなしで保存した、Glyphs の外で書き換えた、`.glyphspackage` など）は、Glyphs 本来のサムネイル（「Ag」）を大きく出します。
-- やめるときは `QuickLook/uninstall.sh` を実行します。拡張を外し、Glyphs の Quick Look 拡張を元に戻します。
+標準のプレビューではストロークの中心線が表示されたり、開いたパスが表示されなかったりすることがあります。Glyphs の編集画面では引き続き輪郭を確認できます。
 
 ## 仕組み
 
@@ -310,9 +283,6 @@ Glyphs.defaults["com.codex.VariableStroke.inspectorMode"] = "callback"
 | 仮想ノードの位置・幅・方向・モード | パスの `attributes`（接続時の復元用に、レイヤーの `userData` にもパスごとに控え） |
 | マスターの既定の幅・高さ・角度・曲線タイプと張り | マスターの `userData` |
 | 線幅プロファイル（曲線・名前・分割数） | フォントの `userData` |
-| スタートウィンドウのプレビューの控え | `~/Library/Caches/com.codex.VariableStroke/StartWindow` |
-| Quick Look のプレビューの PNG と、その元のファイルの状態 | ファイルの拡張属性（`com.codex.VariableStroke.preview`・`com.codex.VariableStroke.previewStamp`） |
-| Finder のアイコンと、プラグインが付けた印 | ファイルの拡張属性（`com.apple.ResourceFork`・`com.apple.FinderInfo`・`com.codex.VariableStroke.icon`） |
 | ストロークが使うプロファイルの ID | パスの `attributes` |
 
 以前の版で保存したノードごとの絶対幅は、ファイルを開いたときに、パス内の最大幅を基準にした％へ換算されます。

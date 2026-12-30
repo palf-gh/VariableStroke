@@ -12,6 +12,55 @@ PLUGIN = Path(__file__).resolve().parents[1] / 'VariableStrokeTool.glyphsTool/Co
 
 
 class SelectorTests(unittest.TestCase):
+    def test_shape_order_groups_outlines_by_original_index(self):
+        method = next(n for n in ast.parse(PLUGIN.read_text()).body
+                      if isinstance(n, ast.FunctionDef) and n.name == '_order_paths')
+
+        class Bezier(list):
+            appendBezierPath_ = list.append
+
+        class Component:
+            bezierPath = 'component'
+
+        stroke = object()
+        line = types.SimpleNamespace(closed=False, openBezierPath=lambda: 'line')
+        layer = types.SimpleNamespace(parent=True, shapes=[line, stroke, Component()])
+        outlines = [types.SimpleNamespace(closed=True, bezierPath=name)
+                    for name in ('outside', 'counter')]
+        ns = dict(objc=types.SimpleNamespace(pyobjc_id=id), glyph_enabled=bool,
+                  NSBezierPath=types.SimpleNamespace(bezierPath=Bezier), GSComponent=Component,
+                  _expansion_plan=lambda layer, state, upright: [(stroke, outlines)] if state else [])
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN), 'exec'), ns)
+        self.assertEqual(ns['_order_paths'](layer),
+                         [([], ['line']), (['outside', 'counter'], []), (['component'], [])])
+        self.assertIs(layer.shapes[1], stroke)
+        layer.parent = False
+        self.assertIsNone(ns['_order_paths'](layer))
+
+    def test_native_file_previews_are_left_alone(self):
+        source = PLUGIN.read_text()
+        for module in ('start_thumbnails', 'file_preview', 'file_icon'):
+            self.assertNotIn(module, source)
+        saved = next(node for node in ast.walk(ast.parse(source))
+                     if isinstance(node, ast.FunctionDef) and node.name == '_on_document_saved')
+        self.assertEqual([call.func.attr for call in ast.walk(saved)
+                          if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)],
+                         ['_sync_export_filters'])
+
+    def test_modern_stroke_font_opening_skips_node_migration(self):
+        tool = next(n for n in ast.parse(PLUGIN.read_text()).body
+                    if isinstance(n, ast.ClassDef) and n.name == 'VariableStrokeTool')
+        method = next(n for n in tool.body if isinstance(n, ast.FunctionDef)
+                      and n.name == '_cleanup_font')
+        method.decorator_list = []
+        ns = dict(GLYPH_KEY='enabled', glyph_enabled=lambda glyph: True,
+                  _migration_checks=lambda path: (False, False, False))
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(PLUGIN), 'exec'), ns)
+        # Any layer access fails, even for the last glyph.
+        glyphs = [types.SimpleNamespace(userData={'enabled': True}) for _ in range(10000)]
+        ns['_cleanup_font'](None, types.SimpleNamespace(filepath='test.glyphs', glyphs=glyphs),
+                            from_disk=True)
+
     def test_export_filters_follow_new_and_replaced_instances(self):
         module = ast.parse(PLUGIN.read_text())
         ensure = next(n for n in module.body if isinstance(n, ast.FunctionDef)
@@ -1167,6 +1216,94 @@ class StrokeFontGateTests(unittest.TestCase):
         self.namespace['Glyphs'] = types.SimpleNamespace(fonts=list(fonts))
         owner = types.SimpleNamespace(_syncing_export=False, _font_has_strokes=lambda f: False)
         self.namespace['_sync_export_filters'](owner)
+
+    def test_prepared_outline_balances_undo_even_on_failure(self):
+        import contextlib
+        bridge = PLUGIN.with_name('glyphs_bridge.py')
+        guard = next(n for n in ast.parse(bridge.read_text()).body
+                     if isinstance(n, ast.FunctionDef) and n.name == 'undo_disabled')
+        self.namespace['contextlib'] = contextlib
+        exec(compile(ast.Module(body=[guard], type_ignores=[]), str(bridge), 'exec'),
+             self.namespace)
+        ns = types.SimpleNamespace
+        events = []
+        manager = ns(disableUndoRegistration=lambda: events.append('disable'),
+                     enableUndoRegistration=lambda: events.append('enable'))
+        layer = ns(parent=ns(undoManager=lambda: manager), paths=[{}], userData={})
+        owner = ns(_move_cache_for=lambda layer: None)
+
+        def expand(*args, **kwargs):
+            events.append('expand')
+            if fail:
+                raise RuntimeError('outline failure')
+
+        self.namespace.update(
+            _strokes_possible=lambda: True, _known_without_strokes=lambda g: False,
+            NSThread=ns(isMainThread=lambda: True), PROFILE=ns(enabled=False),
+            _glyph_state=lambda l: True, _master_for=lambda l: None,
+            layer_is_lowercase=lambda l: False, master_defaults=lambda *args: ns(),
+            LAYER_ITALIC_KEY='italic', LAYER_NIB_ANGLE_KEY='angle',
+            _is_instance=lambda l: False, expand_layer=expand,
+            traceback=ns(format_exc=lambda: events.append('caught')), print=lambda msg: None)
+        for fail in (False, True):
+            events.clear()
+            self.namespace['processLayer_extraHandles_error_'](owner, layer, None, None)
+            self.assertEqual(events, ['disable', 'expand', 'enable'] +
+                             (['caught'] if fail else []))
+
+    def test_interpolation_guards_both_owners_only_on_main_thread(self):
+        import contextlib
+        ns = types.SimpleNamespace
+        events = []
+        glyph, parent = object(), object()
+
+        @contextlib.contextmanager
+        def guard(*owners):
+            events.append(owners)
+            try:
+                yield
+            finally:
+                events.append('restore')
+
+        self.namespace.update(
+            _strokes_possible=lambda: True, _known_without_strokes=lambda g: False,
+            NSThread=ns(isMainThread=lambda: main),
+            PROFILE=ns(section=lambda name: contextlib.nullcontext()),
+            undo_disabled=guard, interpolate_layer=lambda *a, **kw: events.append('write'))
+        interpolate = self.namespace['interpolateLayer_glyph_interpolation_error_']
+        for main in (True, False):
+            events.clear()
+            interpolate(None, ns(parent=parent, paths=[object()]), glyph, {}, None)
+            self.assertEqual(events, [(glyph, parent), 'write', 'restore'] if main else ['write'])
+
+    def test_component_only_interpolation_never_builds_an_outline(self):
+        self.namespace.update(_strokes_possible=lambda: True,
+                              _known_without_strokes=lambda glyph: False)
+        self.assertEqual(self.namespace['interpolateLayer_glyph_interpolation_error_'](
+            None, types.SimpleNamespace(paths=[]), object(), {}, None), (True, None))
+
+    def test_migration_checks_skip_modern_nodes_and_preserve_old_data(self):
+        module = ast.parse(PLUGIN.read_text())
+        check = next(n for n in module.body if isinstance(n, ast.FunctionDef)
+                     and n.name == '_migration_checks')
+        self.namespace.update(GENERATED_KEY='generated', LEGACY_HAIRLINE_KEY='hairline',
+                              LEGACY_KEYS=('legacy',), WIDTH_KEY='oldWidth',
+                              STROKE_COMPONENTS_KEY='components')
+        exec(compile(ast.Module(body=[check], type_ignores=[]), str(PLUGIN), 'exec'),
+             self.namespace)
+        checks = self.namespace['_migration_checks']
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder, 'font.glyphs')
+            self.assertEqual(checks(source), (True, True, True))
+            source.write_text('strokeWidth')
+            self.assertEqual(checks(source), (False, False, False))
+            source.write_text('oldWidth')
+            self.assertEqual(checks(source), (False, True, False))
+            package = Path(folder, 'font.glyphspackage', 'glyphs')
+            package.mkdir(parents=True)
+            (package / 'a.glyph').write_text('components')
+            (package / 'b.glyph').write_text('legacy')
+            self.assertEqual(checks(package.parent), (True, False, True))
 
     def test_processor_touches_nothing_without_a_stroke_font(self):
         reads = []

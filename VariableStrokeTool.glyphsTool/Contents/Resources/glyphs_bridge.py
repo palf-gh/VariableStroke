@@ -924,13 +924,12 @@ def undo_disabled(*owners):
             manager = None
         if manager is not None and all(manager is not other for other in managers):
             managers.append(manager)
-    for manager in managers:
-        manager.disableUndoRegistration()
-    try:
-        yield
-    finally:
+    # Unwind previously acquired managers even if a later one raises.
+    with contextlib.ExitStack() as stack:
         for manager in managers:
-            manager.enableUndoRegistration()
+            manager.disableUndoRegistration()
+            stack.callback(manager.enableUndoRegistration)
+        yield
 
 
 def _kept_store(layer):
@@ -4455,17 +4454,17 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
 
 
 class _RecordedNode(object):
-    __slots__ = ('type', 'userData')
+    __slots__ = ('type', 'point', 'userData')
 
-    def __init__(self, kind, data):
-        self.type, self.userData = kind, data
+    def __init__(self, kind, point, data):
+        self.type, self.point, self.userData = kind, point, data
 
 
 class _RecordedPath(object):
     def __init__(self, path):
         self.attributes = dict(path.attributes or {})
-        self.nodes = [_RecordedNode(kind, dict(data) if data is not None else {})
-                      for _, kind, _, data in path_nodes(path)]
+        self.nodes = [_RecordedNode(kind, point, dict(data) if data is not None else {})
+                      for _, kind, point, data in path_nodes(path)]
 
 
 class _RecordedLayer(object):
@@ -4743,7 +4742,11 @@ def _source_values(path, defaults, key=None):
             join_of(data), bevel_angle_of(data), _after_size(data, base_w, base_h),
             miter_limit_of(data), fold_round_of(data), shear_of(data),
             cap_handle_of(data, 'left'), cap_handle_of(data, 'right'))
-    values = {'width': base_w, 'height': base_h, 'nodes': nodes}
+    # Reuse this decision at every slider position until a master changes.
+    simple = {i for i, v in nodes.items()
+              if v[4] is None and all(x == (0, 0) for x in v[5:11] + v[17:19])
+              and all(x is None for x in v[11:17])}
+    values = {'width': base_w, 'height': base_h, 'nodes': nodes, 'simple': simple}
     if key is not None:
         _remember(_SOURCE_OUTLINES, _SOURCE_OUTLINES_SIZE, key, values)
     return values
@@ -4753,6 +4756,23 @@ def _blend_contours(weighted):
     """Point-wise blend of [(contours, factor)], or None when the contours do
     not share one structure (contour count, segment kinds)."""
     first = weighted[0][0]
+    if len(weighted) == 2:
+        # The usual two-master slider. Check compatibility as we go.
+        (_, a), (second, b) = weighted
+        if len(first) != len(second):
+            return None
+        result = []
+        for left, right in zip(first, second):
+            if len(left) != len(right):
+                return None
+            blended = []
+            for (kind, points), (other, targets) in zip(left, right):
+                if kind != other or len(points) != len(targets):
+                    return None
+                blended.append((kind, tuple((a*x + b*u, a*y + b*v)
+                                            for (x, y), (u, v) in zip(points, targets))))
+            result.append(blended)
+        return result
     for contours, _ in weighted[1:]:
         if len(contours) != len(first) or any(
                 [kind for kind, _ in a] != [kind for kind, _ in b]
@@ -4802,6 +4822,8 @@ def interpolate_layer(layer, glyph, interpolation, cache_key=None, glyph_key=Non
     if cache_key is not None:
         with _CACHE_LOCK:
             cached = _INTERPOLATIONS.get(cache_key)
+            if cached is not None:
+                _INTERPOLATIONS.move_to_end(cache_key)
         if cached is not None:
             shape, result, recorded, blends = cached
             if shape == tuple(len(path.nodes) for path in layer.paths):
@@ -4819,12 +4841,13 @@ def interpolate_layer(layer, glyph, interpolation, cache_key=None, glyph_key=Non
         _apply_interpolation(layer, recorded)
     blends = []
     if recorder.blends:
-        paths = list(layer.paths)
+        # Attribute writes do not change geometry. Reuse the coordinates read
+        # by the recorder rather than crossing the Objective-C bridge again.
         for index, (token, contours) in recorder.blends.items():
             source = recorder.paths[index]
             with PROFILE.section('interpolate layer: blend check'):
-                check = _blend_check([(node.type, xy(real), node.userData)
-                                      for node, real in zip(source.nodes, paths[index].nodes)])
+                check = _blend_check([(node.type, node.point, node.userData)
+                                      for node in source.nodes])
             blends.append((token, (check, contours)))
             _remember(_BLENDS, _BLENDS_SIZE, token, (check, contours))
     if cache_key is not None:
@@ -4956,6 +4979,14 @@ def _within_rules(rules, location):
     return True
 
 
+# A previous preview can leave settings on the target. In that case use
+# the complete interpolation below, including its resets and removals.
+_COMPLEX_NODE_KEYS = frozenset((
+    CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY, *CORNER_HANDLE_KEYS,
+    *CAP_HANDLE_KEYS.values(), JOIN_KEY, MITER_LIMIT_KEY, FOLD_ROUND_KEY,
+    SHEAR_KEY, BEVEL_ANGLE_KEY, AFTER_SCALE_KEY, AFTER_HEIGHT_SCALE_KEY))
+
+
 def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
     """Carry the strokes over to a layer Glyphs has just interpolated (instances in
     the preview, interpolation previews by other plugins, virtual masters).
@@ -5017,24 +5048,27 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
         template = max(enabled_sources, key=lambda item: item[0])[1]
         if path.attributes.get(BLEND_KEY):
             path.attributes[BLEND_KEY] = ''  # copied from a source: not this blend
+        # Recorded attributes are plain dicts. Most optional keys are
+        # absent in both paths, so avoid raising a KeyError for each one.
         for key in _STROKE_ATTRIBUTES:
             if key in template['attributes']:
                 path.attributes[key] = template['attributes'][key]
-            else:
-                _pop(path.attributes, key)  # left over from another source
+            elif key in path.attributes:
+                del path.attributes[key]
         # A hole joined in one source is joined here, its values blended (no
         # length where unset, an older radius as both lengths).
-        hole_sources = [(hole_settings(_Attributes(other['attributes'])), factor)
-                        for _, other, factor in others]
-        holes = {}
-        for corners in set().union(*[set(settings) for settings, _ in hole_sources]):
-            blended = {}
-            for key, unset in (('before', 0.0), ('after', 0.0), ('tension', 100.0)):
-                blended[key] = sum(factor * settings.get(corners, {}).get(
-                    key, settings.get(corners, {}).get('radius', unset)
-                    if key != 'tension' else unset) for settings, factor in hole_sources)
-            holes[corners] = blended
-        _set_hole_settings(path, holes)
+        if any(CROSSING_HOLES_KEY in other['attributes'] for _, other, _ in others):
+            hole_sources = [(hole_settings(_Attributes(other['attributes'])), factor)
+                            for _, other, factor in others]
+            holes = {}
+            for corners in set().union(*[set(settings) for settings, _ in hole_sources]):
+                blended = {}
+                for key, unset in (('before', 0.0), ('after', 0.0), ('tension', 100.0)):
+                    blended[key] = sum(factor * settings.get(corners, {}).get(
+                        key, settings.get(corners, {}).get('radius', unset)
+                        if key != 'tension' else unset) for settings, factor in hole_sources)
+                holes[corners] = blended
+            _set_hole_settings(path, holes)
         if template['profile'] is not None:  # the instance cannot reach the font
             path.attributes[PROFILE_DATA_KEY] = _saved_profile(template['profile'])
         else:
@@ -5100,6 +5134,12 @@ def _interpolate_layer(layer, glyph, interpolation, glyph_key=None):
             node.userData[SCALE_KEY] = sum(f * v[0] for v, f in nodes) / base_w * 100.0
             node.userData[HEIGHT_SCALE_KEY] = sum(f * v[1] for v, f in nodes) / base_h * 100.0
             node.userData[OFFSET_KEY] = sum(f * v[2] for v, f in nodes)
+            if (_COMPLEX_NODE_KEYS.isdisjoint(node.userData)
+                    and all(position in entry['simple'] for entry, _ in values)):
+                node.userData[ROTATION_KEY] = _blend_angles([(v[3], f) for v, f in nodes])
+                node.userData[CORNER_ON_KEY] = False
+                node.userData.pop(WIDTH_KEY, None)
+                continue
             for slot, key in ((5, CORNER_OFFSET_LEFT_KEY), (6, CORNER_OFFSET_RIGHT_KEY),
                               (7, CORNER_HANDLE_KEYS[0]), (8, CORNER_HANDLE_KEYS[1]),
                               (9, CORNER_HANDLE_KEYS[2]), (10, CORNER_HANDLE_KEYS[3])):
