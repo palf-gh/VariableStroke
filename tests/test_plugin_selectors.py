@@ -216,6 +216,22 @@ class SelectorTests(unittest.TestCase):
         namespace[method.name](inspector, 'left', 'x', sender)
         self.assertEqual(len(writes), 1)
 
+    def test_new_corner_parts_at_line_ends_stand_on_the_cut(self):
+        names = ('_stroke_component_modes', '_new_component_settings')
+        body = [node for node in ast.parse(PLUGIN.read_text()).body
+                if isinstance(node, ast.FunctionDef) and node.name in names]
+        namespace = {'_loc': lambda en, ja: ja, 'CUT_ALIGNMENT': 16,
+                     'stroke_component_can_cut': lambda path, index: index == 0}
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(PLUGIN), 'exec'), namespace)
+        settings = namespace['_new_component_settings']
+        self.assertEqual(settings(None, 0, 'right'), {'alignment': 16})
+        self.assertEqual(settings(None, 0, 'cap'), {})
+        self.assertEqual(settings(None, 1, 'left'), {})
+        modes = namespace['_stroke_component_modes']
+        self.assertEqual(modes(True)[0], (16, '線端'))
+        self.assertEqual(modes(True)[1:], modes())
+        self.assertNotIn(16, [mode for mode, _ in modes()])
+
     def test_refresh_updates_reset_button_when_switching_to_intermediate(self):
         module = ast.parse(PLUGIN.read_text())
         plugin = next(node for node in module.body if isinstance(node, ast.ClassDef)

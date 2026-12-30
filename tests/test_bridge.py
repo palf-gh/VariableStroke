@@ -417,6 +417,104 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.stroke_component_options({'alignment': 1, 'fit': True}, 'left'),
                          (1, True))
 
+    # A small slab serif: a fillet from the edge, a round tip, back along the cut.
+    SERIF = [((0, 24), 'line'), ((0, 21), 'offcurve'), ((-2, 19), 'offcurve'),
+             ((-5, 19), 'curve'), ((-11, 19), 'offcurve'), ((-15, 15), 'offcurve'),
+             ((-15, 10), 'curve'), ((-15, 4), 'offcurve'), ((-11, 0), 'offcurve'),
+             ((-5, 0), 'curve'), ((10, 0), 'line')]
+
+    def assert_points(self, found, expected):
+        self.assertEqual(len(found), len(expected))
+        for a, b in zip(found, expected):
+            self.assertAlmostEqual(a[0], b[0], places=5)
+            self.assertAlmostEqual(a[1], b[1], places=5)
+
+    def test_part_on_a_square_cut_stays_as_drawn(self):
+        placed, rest = bridge.fit_part_on_cut(
+            self.SERIF, (0, 0), (120, 0), ('line', [(0, 0), (0, 500)]))
+        self.assert_points(placed, [point for point, _ in self.SERIF])
+        self.assert_points(rest, [(0, 24), (0, 500)])
+
+    def test_part_on_a_slanted_cut_keeps_its_tip_and_joins_the_edge(self):
+        drawn = [point for point, _ in self.SERIF]
+        # Receding from the tip of the cut, then leaning out below it.
+        for far, moved in (((500, 500), 0), ((-500, 500), -19)):
+            placed, rest = bridge.fit_part_on_cut(
+                self.SERIF, (0, 0), (120, 0), ('line', [(0, 0), far]))
+            slant = 1 if far[0] > 0 else -1
+            self.assert_points(placed[3:-1], [(x + moved, y) for x, y in drawn[3:-1]])
+            self.assert_points([placed[0], placed[-1]], [(24 * slant, 24), (10, 0)])
+            # Leaves along the edge, arrives along the underside, without a loop.
+            self.assertAlmostEqual(placed[1][0], placed[1][1] * slant)
+            self.assertTrue(19 < placed[1][1] < 24)
+            self.assertAlmostEqual(placed[2][1], 19)
+            self.assertTrue(placed[3][0] < placed[2][0] < 19 * slant + 1e-9)
+            self.assert_points(rest, [placed[0], far])
+
+    def test_part_on_a_cut_splits_a_curved_edge_without_changing_it(self):
+        edge = [(0, 0), (40, 60), (120, 150), (300, 200)]
+        placed, rest = bridge.fit_part_on_cut(
+            self.SERIF, (0, 0), (120, 0), ('cubic', edge))
+        self.assertAlmostEqual(placed[0][1], 24)
+        self.assert_points([rest[0], rest[-1]], [placed[0], edge[-1]])
+        middle = bridge._split_segment('cubic', rest, 0.5)[0][-1]
+        nearest = min(math.dist(middle, bridge.cubic(*edge, i / 4000)) for i in range(4001))
+        self.assertLess(nearest, 0.05)
+
+    def test_part_that_cannot_stand_on_the_cut_is_refused(self):
+        part = self.SERIF
+        fit = bridge.fit_part_on_cut
+        self.assertIsNone(fit(part, (0, 0), (8, 0), ('line', [(0, 0), (0, 500)])))  # short cut
+        self.assertIsNone(fit(part, (0, 0), (120, 0), ('line', [(0, 0), (0, 20)])))  # short edge
+        self.assertIsNone(fit(part, (0, 0), (120, 0), ('line', [(0, 0), (-900, 90)])))  # no corner
+        self.assertIsNone(fit(part[::-1], (0, 0), (120, 0), ('line', [(0, 0), (0, 500)])))
+
+    def test_part_on_the_cut_takes_the_place_of_the_corner_at_both_sides(self):
+        from unittest.mock import patch
+
+        part = [(point, Node(*point, kind)) for point, kind in self.SERIF]
+        for _, node in part:
+            node.smooth = False
+
+        def place(outline, node, point):
+            node.position.x, node.position.y = point
+        path = Path([Node(700, 750), Node(300, 400)])
+        path.attributes[bridge.CAP_START_KEY] = 'horizontal'
+        Layer([path])
+        defaults = bridge.StrokeDefaults(120, 40)
+        specs = [{'node': 0, 'side': side, 'name': '_corner.serif', 'alignment': bridge.CUT_ALIGNMENT}
+                 for side in ('left', 'right')]
+        path.attributes[bridge.STROKE_COMPONENTS_KEY] = specs
+        for upright in (False, True):
+            outlines = bridge.generated_paths(path, defaults, upright=upright)
+            outline = outlines[0]
+            before = len(outline.nodes)
+            corners = [bridge.xy(node) for node in outline.nodes if abs(node.position.y - 750) < 1e-6]
+            self.assertEqual(len(corners), 2)
+            for spec, target, first, second in bridge._component_attachments(path, outlines, defaults):
+                self.assertIsNone(second)
+                with patch.object(bridge, '_square_corner_part', return_value=part), \
+                        patch.object(bridge, '_set_splice_handle', side_effect=place):
+                    self.assertTrue(bridge._attach_on_cut(None, spec, target, first))
+            self.assertEqual(len(outline.nodes), before + 2 * (len(part) - 1))
+            on_cut = [node for node in outline.nodes if abs(node.position.y - 750) < 1e-6]
+            self.assertAlmostEqual(max(node.position.y for node in outline.nodes), 750)
+            self.assertEqual(len(on_cut), 6)
+            nodes = list(outline.nodes)
+            for previous, node in zip([nodes[-1]] + nodes[:-1], nodes):
+                if node.type != 'offcurve':
+                    self.assertEqual(node.type == 'curve', previous.type == 'offcurve')
+
+    def test_cut_snap_is_only_for_corners_of_line_ends(self):
+        cut = bridge.CUT_ALIGNMENT
+        self.assertEqual(bridge.stroke_component_options({'alignment': cut}, 'left'), (cut, False))
+        self.assertEqual(bridge.stroke_component_options({'alignment': cut}, 'cap')[0], 0)
+        path = Path([Node(0, 0), Node(0, 200), Node(100, 200)])
+        self.assertEqual([bridge.stroke_component_can_cut(path, i) for i in range(3)],
+                         [True, False, True])
+        path.closed = True
+        self.assertFalse(bridge.stroke_component_can_cut(path, 0))
+
     def test_cap_tangent_turns_the_side_handle_and_keeps_its_length(self):
         path = self.falling_stroke()
         before = self.cap_controls(path)

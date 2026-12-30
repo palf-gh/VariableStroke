@@ -3821,8 +3821,24 @@ def _component_attachments(path, outlines, defaults=None):
             spec['_splice_segments'] = tuple(
                 segments[k % len(segments)] for k in adjacent
                 if segments and (path.closed or 0 <= k < len(segments)))
+        if (stroke_component_options(spec, side)[0] == CUT_ALIGNMENT
+                and stroke_component_can_cut(path, index)):
+            cap = stroke_component_targets(path, outlines, index, 'cap', defaults)
+            if cap is not None:
+                spec['_cut_end'] = xy(cap[2] if cap[1] == target[1] else cap[1])
         attachments.append((spec, *target))
     return attachments
+
+
+# Snap of a corner component that stands on the cut of a line end. Glyphs has no
+# such snap; builds without it read the value as 0, "left".
+CUT_ALIGNMENT = 16
+
+
+def stroke_component_can_cut(path, index):
+    """Whether the on-curve node `index` is a line end, which has a cut."""
+    count = sum(1 for node in path.nodes if node.type != OFFCURVE)
+    return not path.closed and index in (0, count - 1)
 
 
 def stroke_component_options(spec, side):
@@ -3831,6 +3847,8 @@ def stroke_component_options(spec, side):
     if options is None:
         options = 10 if side == 'cap' else 0
     options = int(options)
+    if options & CUT_ALIGNMENT and side != 'cap':
+        return CUT_ALIGNMENT, flag(spec.get('fit'))
     return options & 7, flag(spec['fit']) if 'fit' in spec else bool(options & 8)
 
 
@@ -4123,6 +4141,189 @@ def _smooth_component_connections(outline, original_nodes, segments=(), stroke_e
         _set_splice_handle(outline, handle, position)
 
 
+def _line_crossing(p, d, q, e):
+    """How far along `d` from p and along `e` from q the two lines meet."""
+    det = d[0] * e[1] - d[1] * e[0]
+    if abs(det) < 1e-6 * length(d) * length(e) or not det:
+        return None
+    w = sub(q, p)
+    return (w[0] * e[1] - w[1] * e[0]) / det, (w[0] * d[1] - w[1] * d[0]) / det
+
+
+def fit_part_on_cut(part, corner, cut_end, edge):
+    """Stand a corner component on the cut of a line end that is not square.
+
+    `part` lists (point, kind) as drawn for a square corner: from the stroke's
+    edge (x = 0, y into the ink) to the cut (y = 0, x into the ink). `edge` is the
+    (kind, points) piece of the outline that leaves `corner`, and `cut_end` the
+    other corner of the cut.
+
+    The part keeps its shape on the cut; only the piece that joins the edge
+    follows its slant. Where the edge leans outward, the part moves out with it,
+    so that it stands out from the edge as far as it was drawn to. Returns the
+    placed points and the rest of the edge, or None if the part does not fit.
+    """
+    solid = [i for i, (_, kind) in enumerate(part) if kind != OFFCURVE]
+    if len(solid) < 2 or solid[0] != 0 or solid[-1] != len(part) - 1:
+        return None
+    local = [(-x, y) for (x, y), _ in part]  # x outward
+    if abs(local[0][0]) > 1 or abs(local[-1][1]) > 1 or local[0][1] < 1e-3:
+        return None
+    cut = sub(cut_end, corner)
+    span = length(cut)
+    if span < 1e-6 or not 0 <= -local[-1][0] < span:
+        return None
+    out = mul(cut, -1 / span)
+    kind, points = edge
+    inward = (-out[1], out[0])
+    far = [sub(p, corner) for p in points]
+    if sum(inward[0] * p[0] + inward[1] * p[1] for p in far[1:]) < 0:
+        inward = mul(inward, -1)
+    # The edge in the part's own coordinates: (outward, depth).
+    curve = [(p[0] * out[0] + p[1] * out[1], p[0] * inward[0] + p[1] * inward[1]) for p in far]
+
+    def split(depth):
+        """The edge cut in two where it first reaches `depth`."""
+        if depth <= 0:
+            return 0.0, _split_segment(kind, curve, 0.0)
+        low, steps = 0.0, 64
+        for step in range(1, steps + 1):
+            high = step / steps
+            if _split_segment(kind, curve, high)[0][-1][1] >= depth:
+                break
+            low = high
+        else:
+            return None
+        for _ in range(40):
+            middle = (low + high) / 2
+            if _split_segment(kind, curve, middle)[0][-1][1] < depth:
+                low = middle
+            else:
+                high = middle
+        return high, _split_segment(kind, curve, high)
+
+    start = split(local[0][1])
+    joint = split(max(0.0, local[solid[1]][1]))
+    if start is None or joint is None or not 0 < start[0] < 1 - 1e-6:
+        return None
+    first, rest = start[1][0][-1], start[1][1]
+    if abs(first[0]) > 4 * first[1]:
+        return None  # the edge runs along the cut; there is no corner to dress
+    shift = max(0.0, joint[1][0][-1][0])
+    placed = [(x + shift, y) for x, y in local]
+    placed[0], placed[-1] = first, local[-1]
+    if solid[1] == 3:
+        joining = placed[3]
+        leave, arrive = sub(local[1], local[0]), sub(local[2], local[3])
+        slant = _piece_tangent((kind, start[1][0]), True)
+        drawn = _line_crossing(local[0], leave, local[3], arrive)
+        now = _line_crossing(first, mul(slant, -1), joining, arrive)
+        if (abs(leave[0]) < 0.2 * abs(leave[1]) and drawn and now
+                and min(drawn) > 0 and min(now) > 0):
+            # The same share of the way to where the two tangents meet.
+            placed[1] = add(first, mul(slant, -now[0] / drawn[0]))
+            placed[2] = add(joining, mul(arrive, now[1] / drawn[1]))
+        else:
+            placed[1] = add(first, leave)
+            placed[2] = add(joining, arrive)
+
+    def back_to_font(p):
+        return (corner[0] + p[0] * out[0] + p[1] * inward[0],
+                corner[1] + p[0] * out[1] + p[1] * inward[1])
+
+    return [back_to_font(p) for p in placed], [back_to_font(p) for p in rest]
+
+
+def _square_corner_part(layer, spec):
+    """The corner component as Glyphs sets it on a square corner at the origin,
+    from the vertical edge to the horizontal one: [(point, node)] or None."""
+    from GlyphsApp import GSHint, CORNER
+    size = 5000
+    square = GSPath()
+    for point in ((size, 0), (size, size), (0, size), (0, 0)):
+        square.nodes.append(GSNode(point, LINE))
+    square.closed = True
+    hint = GSHint()
+    hint.type = CORNER
+    hint.name = str(spec['name'])
+    x, y = (abs(float(value)) / 100 for value in spec.get('scale', (100, 100)))
+    hint.scale = (x, y)
+    layer.shapes.append(square)
+    try:
+        hint.originNode = square.nodes[3]
+        layer.hints.append(hint)
+        try:
+            if not square.decomposeCorner_(hint):
+                return None
+        finally:
+            if hint in layer.hints:
+                layer.hints.remove(hint)
+    finally:
+        layer.shapes.remove(square)
+    nodes = [(xy(node), node) for node in square.nodes]
+    top = [i for i, (p, _) in enumerate(nodes) if length(sub(p, (0, size))) < 1e-3]
+    if len(top) != 1:
+        return None
+    nodes = nodes[top[0] + 1:] + nodes[:top[0]]
+    end = [i for i, (p, _) in enumerate(nodes) if length(sub(p, (size, 0))) < 1e-3]
+    return nodes[:end[0]] if len(end) == 1 and end[0] else None
+
+
+def _attach_on_cut(layer, spec, outline, corner):
+    """Replace the outline node `corner` by the component, standing on the cut."""
+    if spec.get('_cut_end') is None:
+        return False
+    nodes = list(outline.nodes)
+    at = nodes.index(corner)
+    nodes = nodes[at:] + nodes[:at]
+    origin, cut = xy(corner), sub(spec['_cut_end'], xy(corner))
+    edge = None
+    for forward in (True, False):
+        # The corner first, then the outline away from it on the edge's side.
+        walk = nodes if forward else nodes[:1] + nodes[:0:-1]
+        beside = sub(xy(walk[-1]), origin)
+        if (walk[-1].type != OFFCURVE and length(beside) > 1e-6 and
+                # Another component's end may have been rounded off the cut.
+                abs(beside[0] * cut[1] - beside[1] * cut[0]) < length(cut)
+                and beside[0] * cut[0] + beside[1] * cut[1] > 0):
+            count = 3 if walk[1].type == OFFCURVE else 1
+            if len(walk) > count + 1 and walk[count].type != OFFCURVE:
+                edge = walk[:count + 1]
+                # The part of the cut that is left beside another component.
+                limit = xy(walk[-1])
+                break
+    if edge is None:
+        return False
+    part = _square_corner_part(layer, spec)
+    if not part:
+        return False
+    fitted = fit_part_on_cut([(point, node.type) for point, node in part], origin, limit,
+                             ('cubic' if len(edge) == 4 else 'line', [xy(node) for node in edge]))
+    if fitted is None:
+        return False
+    placed, rest = fitted
+    for node, point in zip(edge[1:-1], rest[1:-1]):
+        _set_splice_handle(outline, node, point)
+    fresh = []
+    for (_, node), point in zip(part, placed):
+        new = GSNode(point, node.type)
+        new.smooth = bool(node.smooth)
+        fresh.append(new)
+    if forward:
+        fresh.reverse()
+    solid = [i for i, node in enumerate(fresh) if node.type != OFFCURVE]
+    for i in solid:
+        if i:
+            fresh[i].type = CURVE if fresh[i - 1].type == OFFCURVE else LINE
+    fresh[0].type = LINE if forward or len(edge) == 2 else CURVE
+    points = placed[::-1] if forward else placed
+    for offset, node in enumerate(fresh):
+        outline.nodes.insert(at + offset, node)
+        _set_splice_handle(outline, node, points[offset])  # unrounded, as the rest
+    outline.nodes.remove(corner)
+    return True
+
+
 def _decompose_stroke_component(layer, spec, outline, first, second):
     from GlyphsApp import GSHint, CORNER, CAP
     name = str(spec['name'])
@@ -4141,6 +4342,10 @@ def _decompose_stroke_component(layer, spec, outline, first, second):
             return
     hint.name = name
     alignment, fit = stroke_component_options(spec, str(spec['side']))
+    if alignment == CUT_ALIGNMENT:
+        if second is None and _attach_on_cut(layer, spec, outline, first):
+            return
+        alignment = 0  # no straight cut here; attach it the way Glyphs does
     hint.options = (hint.options & ~15) | alignment | (8 if fit else 0)
     x, y = (float(value) / 100 for value in spec.get('scale', (100, 100)))
     # Both corner slots use the same horizontal convention in the inspector.

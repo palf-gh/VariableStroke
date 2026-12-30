@@ -46,6 +46,7 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            expand_layer, generated, undo_disabled,
                            STROKE_COMPONENTS_KEY, stroke_component_options, stroke_component_targets,
                            stroke_component_specs, stroke_component_anchor,
+                           stroke_component_can_cut, CUT_ALIGNMENT,
                            bind_stroke_component_anchors, generated_paths, flag,
                            cleanup_legacy_layer, glyph_enabled, GLYPH_KEY, set_glyph_enabled,
                            normalize_layer, MASTER_WIDTH_KEY, master_default_width,
@@ -2181,9 +2182,17 @@ def _selected_component_node(layer, selected):
     return path, nodes.index(node)
 
 
-def _stroke_component_modes():
-    return [(0, _loc('Left', '左')), (2, _loc('Center', '中央')),
-            (1, _loc('Right', '右')), (4, _loc('Fixed', '固定'))]
+def _stroke_component_modes(on_cut=False):
+    """The snap choices; `on_cut`: for a corner of a line end."""
+    modes = [(0, _loc('Left', '左')), (2, _loc('Center', '中央')),
+             (1, _loc('Right', '右')), (4, _loc('Fixed', '固定'))]
+    return [(CUT_ALIGNMENT, _loc('Cut', '線端'))] + modes if on_cut else modes
+
+
+def _new_component_settings(path, index, side):
+    """A corner part added at a line end stands on its cut."""
+    on_cut = side != 'cap' and stroke_component_can_cut(path, index)
+    return {'alignment': CUT_ALIGNMENT} if on_cut else {}
 
 
 class VariableStrokeContextMenu(NSObject):
@@ -2296,11 +2305,12 @@ class VariableStrokeContextMenu(NSObject):
 
     def strokeComponent_(self, sender):
         layer, path, index, side, name = sender.representedObject()
-        self._set_stroke_component(layer, path, index, side, name)
+        self._set_stroke_component(layer, path, index, side, name,
+                                   _new_component_settings(path, index, side))
 
     def strokeComponentSettings_(self, sender):
         layer, path, index, side, spec = sender.representedObject()
-        modes = _stroke_component_modes()
+        modes = _stroke_component_modes(bool(_new_component_settings(path, index, side)))
         alignment, fit = stroke_component_options(spec, side)
         panel = Group((0, 0, 270, 140))
         panel.snapLabel = TextBox((0, 4, 100, 20), _loc('Alignment', 'スナップ'))
@@ -3229,6 +3239,10 @@ class VariableStrokeTool(SelectTool):
             row.y = EditText((560, 0, 35, 20), sizeStyle='small', continuous=False,
                              callback=lambda sender, side=side:
                                  self._edit_inspector_component(side, 'y', sender))
+            row.snap.getNSPopUpButton().setToolTip_(_loc(
+                'Cut: stand the part on the cut of the line end, unslanted; only its joint follows the '
+                'edge. The sign of the scale has no effect.',
+                '線端：部品を傾けずに線端の切り口に沿わせ、付け根だけを輪郭の傾きに合わせます。倍率の符号は使いません。'))
             row.x.getNSTextField().setToolTip_(_loc(
                 'Negative values flip horizontally.', '負の値で左右反転します。'))
             row.y.getNSTextField().setToolTip_(_loc(
@@ -4235,8 +4249,10 @@ class VariableStrokeTool(SelectTool):
                                     if eligible and candidate.startswith(prefix))
             if name not in choices:
                 choices.append(name)
-            modes = _stroke_component_modes()
-            alignment, fit = stroke_component_options(spec, side)
+            settings = _new_component_settings(path, index, side)
+            modes = _stroke_component_modes(bool(settings))
+            alignment, fit = stroke_component_options(spec or settings, side)
+            free = bool(name) and alignment != CUT_ALIGNMENT
             scale = spec.get('scale', (100, 100))
             row.name.setItems([_loc('None', 'なし')] + choices[1:])
             row.name.set(choices.index(name))
@@ -4244,10 +4260,10 @@ class VariableStrokeTool(SelectTool):
             row.snap.set(next((i for i, (mode, _) in enumerate(modes) if mode == alignment), 0))
             row.snap.enable(bool(name))
             row.fit.set(fit)
-            row.fit.enable(bool(name))
+            row.fit.enable(free)  # a part on the cut always joins cleanly
             smooth = flag(spec.get('smooth'))
             row.smooth.set(smooth)
-            row.smooth.enable(bool(name))
+            row.smooth.enable(free)
             for field, value in zip((row.x, row.y), scale):
                 field.set('%g' % float(value))
                 field.enable(bool(name))
