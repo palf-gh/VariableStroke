@@ -4,6 +4,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from threading import Lock
 import math
+import os
 import width_profile
 
 CAPS = ('flat', 'round', 'ellipse', 'square', 'horizontal', 'vertical', 'angle', 'curve')
@@ -401,11 +402,8 @@ def _refit(points, p0, p3):
     best = None
     for _ in range(6):
         controls = _handles(p0, p3, d0, d1, samples, us, chord)
-        curve = [cubic(*controls, i / 64.0) for i in range(65)]
-        nearest = _nearest_along(samples, curve)
-        error = sum(min(_point_segment_distance(p, curve[j], curve[j + 1])
-                        for j in (i - 1, i) if 0 <= j < 64) ** 2
-                    for p, i in zip(samples, nearest))
+        distances, nearest = _fit_distances(controls, samples)
+        error = sum(distance ** 2 for distance in distances)
         if best is None or error < best[0]:
             best = (error, controls)
         us = [min(max(i / 64.0, 1e-3), 1 - 1e-3) for i in nearest]
@@ -535,25 +533,32 @@ class _StrokeBand(object):
         self.low, self.high = min(values), max(values)
 
     def score(self, side_a, side_b):
-        """How far the new edges stray: squared moves of both edges, and
-        heavily where the stroke grows thicker or thinner than its ends and
-        its course allow."""
-        deviations = []
-        for k, side in enumerate((side_a, side_b)):
-            curve = [cubic(*side[1], i / 24.0) for i in range(25)]
-            deviations.append([(q[0] - p[0]) * out[0] + (q[1] - p[1]) * out[1]
-                               for p, q, out in zip(self.samples[k],
-                                                    _nearest_walk(curve, self.samples[k]),
-                                                    self.outward[k])])
-        total = sum(d * d for values in deviations for d in values)
-        for k in (0, 1):
-            for i, d in enumerate(deviations[k]):
-                across = deviations[1 - k][self.opposite[k][i]]
-                thick = self.thickness[k][i] + d + across
-                swell = max(0.0, thick - self.high) + max(0.0, self.low - thick)
-                shift = (d - across) / 2.0
-                total += SHEAR_SWELL_WEIGHT * swell * swell + SHEAR_CENTER_WEIGHT * shift * shift
-        return total
+        """How far the new edges stray (see _band_score)."""
+        return _band_score(self.samples, self.outward, self.opposite, self.thickness,
+                           self.low, self.high, side_a[1], side_b[1],
+                           SHEAR_SWELL_WEIGHT, SHEAR_CENTER_WEIGHT)
+
+
+def _band_score(samples, outward, opposite, thickness, low, high, side_a, side_b,
+                swell_weight, center_weight):
+    """How far new edges (cubics) stray from a _StrokeBand: squared moves of
+    both edges, and heavily where the stroke grows thicker or thinner than its
+    ends and its course allow."""
+    deviations = []
+    for k, side in enumerate((side_a, side_b)):
+        curve = [cubic(*side, i / 24.0) for i in range(25)]
+        deviations.append([(q[0] - p[0]) * out[0] + (q[1] - p[1]) * out[1]
+                           for p, q, out in zip(samples[k], _nearest_walk(curve, samples[k]),
+                                                outward[k])])
+    total = sum(d * d for values in deviations for d in values)
+    for k in (0, 1):
+        for i, d in enumerate(deviations[k]):
+            across = deviations[1 - k][opposite[k][i]]
+            thick = thickness[k][i] + d + across
+            swell = max(0.0, thick - high) + max(0.0, low - thick)
+            shift = (d - across) / 2.0
+            total += swell_weight * swell * swell + center_weight * shift * shift
+    return total
 
 
 def _nearest_walk(polyline, points):
@@ -1275,6 +1280,10 @@ class _Side(object):
 
     def at(self, t):
         edges = self._edges.get(t)
+        if edges is None and _side_edges is not None and self._modulation is None:
+            edges = self._edges[t] = _side_edges(
+                self.kind, self.pts, self.n0, self.n1, self.size_slopes,
+                None if self.kind == 'line' else self._thickness_range(), t)
         if edges is None:
             pts = self.pts
             p = add(mul(pts[0], 1-t), mul(pts[1], t)) if self.kind == 'line' else cubic(*pts, t)
@@ -1441,10 +1450,8 @@ class _Side(object):
                     alpha, beta = alpha*scale, beta*scale
                 controls = (p0, add(p0, mul(d0, alpha)),
                             sub(p3, mul(d1, beta)), p3)
-            curve = [cubic(*controls, i/64.0) for i in range(65)]
-            nearest = _nearest_along(samples, curve)
-            error = max(min(_point_segment_distance(p, curve[j], curve[j+1])
-                            for j in (i-1, i) if 0 <= j < 64) for p, i in zip(samples, nearest))
+            distances, nearest = _fit_distances(controls, samples)
+            error = max(distances)
             if best is None or error < best[0]:
                 best = (error, controls)
             if error <= FIT_TOLERANCE / 4.0:
@@ -2111,6 +2118,14 @@ def _nearest_along(samples, curve, window=24):
         result.append(best_i)
         start = max(0, best_i - 4)
     return result
+
+
+def _fit_distances(controls, samples):
+    """Each sample's distance to a cubic (as 64 steps), and the step nearest it."""
+    curve = [cubic(*controls, i/64.0) for i in range(65)]
+    nearest = _nearest_along(samples, curve)
+    return [min(_point_segment_distance(p, curve[j], curve[j+1])
+                for j in (i-1, i) if 0 <= j < 64) for p, i in zip(samples, nearest)], nearest
 
 
 def _handles(p0, p3, d0, d1, samples, us, chord):
@@ -5006,3 +5021,41 @@ def _with_end(piece, at_end, point):
     pts = list(pts)
     pts[-1 if at_end else 0] = point
     return (kind, tuple(pts))
+
+
+# The numeric loops above in C (native/stroke_native.c), where it loads: the same
+# results to the last bit, several times as fast. `_side_edges` is what _Side.at
+# does without a width profile; there it runs the Python steps instead.
+NATIVE_NAMES = ('unit', 'length', 'cubic', 'cubic_derivative', '_point_segment_distance',
+                '_segment_intersection', '_fit_distances', '_curve_distance', '_nearest_on',
+                '_band_score', '_refit_far', '_handles', '_curvature_ratio', '_ribbon_hits')
+_side_edges = None
+_native = None
+
+
+def _load_native():
+    """The compiled module, or None where it does not load (another processor, a
+    Python before 3.10) or where this Python's hypot works another way."""
+    if os.environ.get('VARIABLE_STROKE_PURE'):
+        return None
+    try:
+        import _stroke_native as native
+        probe = [(1.0 + k * 37.123456789, 611.7 / (k + 1.1)) for k in range(200)]
+        if all(native.length(p) == length(p) for p in probe):
+            return native
+    except Exception:
+        pass
+    return None
+
+
+def use_native(native):
+    """Run the loops in `native`, or in Python with None (tests)."""
+    global _native, _side_edges
+    _native = native
+    for name in NATIVE_NAMES:
+        globals()[name] = _PYTHON[name] if native is None else getattr(native, name)
+    _side_edges = None if native is None else native._side_edges
+
+
+_PYTHON = {name: globals()[name] for name in NATIVE_NAMES}
+use_native(_load_native())

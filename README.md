@@ -298,6 +298,12 @@ Glyphs.defaults["com.codex.VariableStroke.inspectorMode"] = "callback"
 ## 開発者向け
 
 - 幾何処理は `variable_stroke_core.py`、Glyphs とのやりとりは `glyphs_bridge.py`、コピー用の PDF・SVG 生成は `clipboard_export.py` にあります。両プラグインのバンドル内にある同名ファイルは配布用のコピーです。
+- `variable_stroke_core.py` の重い数値計算は、同じ処理を C で書いた `native/stroke_native.c`（`_stroke_native.abi3.so`、Apple シリコンと Intel の両対応）で動きます。読み込めない環境では Python のまま動き、結果は最後の桁まで同じです。どちらかの式を変えるときは両方を直し、次のコマンドでビルドします（両バンドルへのコピーも行います）。環境変数 `VARIABLE_STROKE_PURE=1` を付けると C を使わずに動きます。
+
+  ```bash
+  native/build.sh
+  ```
+
 - テストは次のコマンドで実行します。
 
   ```bash
