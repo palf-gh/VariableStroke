@@ -118,8 +118,9 @@ FOLD_ROUND_KEY = 'com.codex.VariableStroke.foldRound'
 # clockwise on the page (see shear_outline_vertices); absent: square to the
 # centerline.
 SHEAR_KEY = 'com.codex.VariableStroke.shear'
-# Per bevelled node: the width and height percent after the corner (the
-# segment leaving the node); absent, the stroke goes on as thick as before it.
+# Per corner node: the width and height percent after the corner (the segment
+# leaving the node); absent, the stroke goes on as thick as before it. They
+# count only where the stroke turns (see takes_after).
 AFTER_SCALE_KEY = 'com.codex.VariableStroke.scaleAfter'
 AFTER_HEIGHT_SCALE_KEY = 'com.codex.VariableStroke.heightScaleAfter'
 GLYPH_BEVELS_KEY = 'com.codex.VariableStroke.glyphHasBevels'
@@ -737,9 +738,10 @@ def width(node, path=None, base=None):
 
 
 def after_data(data):
-    """A bevelled node's values for the segment after its corner (see
-    AFTER_SCALE_KEY), or None where the stroke goes on as before it."""
-    if not join_of(data):
+    """A node's values for the segment after its corner (see AFTER_SCALE_KEY),
+    or None where the stroke goes on as before it. Whether the node has a
+    corner to change at is for takes_after to say."""
+    if data is None:
         return None
     width, height = data.get(AFTER_SCALE_KEY), data.get(AFTER_HEIGHT_SCALE_KEY)
     if width is None and height is None:
@@ -751,6 +753,40 @@ def after_data(data):
         else:
             after.pop(key, None)  # shares the other percent, as a node's does
     return after
+
+
+# The least turn of the centerline (cosine) that makes a plain node a corner:
+# 10 degrees, where the core stops fading a corner to a smooth node.
+_CORNER_TURN = math.cos(math.radians(10))
+
+
+def takes_after(items, index, closed):
+    """Whether the stroke can change its size at items[index] (see path_nodes):
+    a bevel, a limited miter or a plain corner. Not at the ends of an open
+    path, nor where a plain node goes straight or smoothly on: the edges
+    would have to jump there."""
+    count = len(items)
+    if not closed and not (any(item[1] != OFFCURVE for item in items[:index]) and
+                           any(item[1] != OFFCURVE for item in items[index+1:])):
+        return False
+    if join_of(items[index][3]):
+        return True
+    x, y = items[index][2]
+    ways = []
+    for step in (-1, 1):
+        # Past a handle that lies on its node, to the next point that does not.
+        for k in range(1, count):
+            other = index + step * k
+            if not closed and not 0 <= other < count:
+                break
+            point = items[other % count][2]
+            way = (step * (point[0] - x), step * (point[1] - y))
+            size = math.hypot(*way)
+            if size > 1e-6:
+                ways.append((way[0] / size, way[1] / size))
+                break
+    return len(ways) == 2 and \
+        ways[0][0] * ways[1][0] + ways[0][1] * ways[1][1] < _CORNER_TURN
 
 
 def nib_of(data, base_width, base_height, default_angle):
@@ -802,13 +838,15 @@ def segments_for_path(path, defaults=None, items=None):
     base_width = stroke_width(path, defaults)
     base_height = stroke_height(path, defaults)
     # (type, point, nib, nib after): every on-curve nib once, though it ends
-    # one segment and starts the next; a bevelled corner may start the next
-    # thicker or thinner (see after_data).
+    # one segment and starts the next; a corner may start the next thicker or
+    # thinner (see after_data).
     entries = []
-    for _, kind, point, data in items:
+    for index, (_, kind, point, data) in enumerate(items):
         nib = None if data is None else nib_of(data, base_width, base_height,
                                                defaults.nib_angle)
         after = after_data(data)
+        if after is not None and not takes_after(items, index, bool(path.closed)):
+            after = None
         entries.append((kind, point, nib, nib if after is None else
                         nib_of(after, base_width, base_height, defaults.nib_angle)))
     if path.closed:
@@ -1817,23 +1855,23 @@ def ellipse_cap_nodes(path, items=None):
     return result
 
 
-def after_handles(path, defaults=None, items=None):
-    """Width handles for the stroke after each cut corner (a bevel or a limited
-    miter, see after_data): [{'node', 'center', 'left', 'right' (where the
+def after_handles(path, defaults=None, items=None, selected=()):
+    """Width handles for the stroke after each corner that is cut (a bevel or a
+    limited miter) or has a size of its own after it (see after_data), and
+    after the plain corners among the `selected` nodes: [{'node', 'center', 'left', 'right' (where the
     stroke after the corner starts, on both sides), 'tangent' (the way it
     goes on), 'scale', 'height_scale' (its percents now)}]."""
     from variable_stroke_core import nib_edges
     defaults = _resolve(defaults, path)
     items = path_nodes(path) if items is None else items
     closed = bool(path.closed)
-    on_curve = _on_curve(items, closed)
+    on_curve = [i for i, item in enumerate(items) if item[1] != OFFCURVE]
     segments = segments_for_path(path, defaults, items)
     result = []
-    for k, segment in enumerate(segments):
-        if k >= len(on_curve):
-            break
-        node, _, point, data = on_curve[k]
-        if not join_of(data):
+    for index, segment in zip(on_curve, segments):
+        node, _, _, data = items[index]
+        if not (join_of(data) or after_data(data) is not None or node in selected) or \
+                not takes_after(items, index, closed):
             continue
         kind, points, nib = segment[0], segment[1], segment[2]
         tangent = sub(points[1], points[0])
@@ -1855,7 +1893,7 @@ def after_handles(path, defaults=None, items=None):
 
 
 def set_after_size(node, key, value, current):
-    """Set the width (AFTER_SCALE_KEY) or height percent after a cut corner;
+    """Set the width (AFTER_SCALE_KEY) or height percent after a corner;
     the other one, when unset, keeps its size now (`current`, the handle's
     percents) instead of following this one."""
     other, other_value = ((AFTER_HEIGHT_SCALE_KEY, current['height_scale'])
@@ -2207,6 +2245,16 @@ def _swap_mapping(mapping, pairs):
             mapping[right_key] = left_value
 
 
+def _swap_after_size(data):
+    """Exchange a corner's size before and after it, for a reversed path."""
+    after = after_data(data)
+    if after is None:
+        return
+    before = scale_of(data), height_scale_of(data)
+    data[SCALE_KEY], data[HEIGHT_SCALE_KEY] = scale_of(after), height_scale_of(after)
+    data[AFTER_SCALE_KEY], data[AFTER_HEIGHT_SCALE_KEY] = before
+
+
 def reverse_stroke_data(path):
     """Keep the stroke looking the same after the path is reversed.
 
@@ -2224,6 +2272,7 @@ def reverse_stroke_data(path):
         (CORNER_HANDLE_KEYS[1], CORNER_HANDLE_KEYS[3]),
         (CORNER_OFFSET_LEFT_KEY, CORNER_OFFSET_RIGHT_KEY),
         (CAP_HANDLE_KEYS['left'], CAP_HANDLE_KEYS['right']))
+    items = None
     for node in on_curve:
         try:
             data = node.userData
@@ -2231,6 +2280,11 @@ def reverse_stroke_data(path):
             continue
         if not data:
             continue
+        if after_data(data) is not None and not _legacy_width(data):
+            items = path_nodes(path) if items is None else items
+            if takes_after(items, _index_of([item[0] for item in items], node),
+                           bool(path.closed)):
+                _swap_after_size(data)
         _swap_mapping(data, handle_pairs)
         _negate_stored(data, OFFSET_KEY)
     try:
@@ -5027,10 +5081,10 @@ def _source_outline(path, defaults, key=None):
     return contours
 
 
-def _after_size(data, base_width, base_height):
-    """(width, height) after a bevelled corner (see after_data), or None."""
-    after = after_data(data)
-    if after is None:
+def _after_size(items, index, closed, base_width, base_height):
+    """(width, height) after the corner at items[index] (see after_data), or None."""
+    after = after_data(items[index][3])
+    if after is None or not takes_after(items, index, closed):
         return None
     nib = nib_of(after, base_width, base_height, 0.0)
     return (nib[0], nib[1])
@@ -5041,7 +5095,7 @@ def _source_values(path, defaults, key=None):
     Glyphs once per edit of the glyph (by `key`) instead of once per instance:
     {'width', 'height', 'nodes': {position: (w, h, offset, rotation, corner
     spec or None, left offset, right offset, 4 corner handles, join, bevel angle,
-    (width, height) after a bevel or None, miter limit or None, fold rounding,
+    (width, height) after a corner or None, miter limit or None, fold rounding,
     shear, cap-handle shifts)}}."""
     if key is not None:
         key = ('values',) + tuple(key)
@@ -5052,7 +5106,8 @@ def _source_values(path, defaults, key=None):
     base_w = stroke_width(path, defaults)
     base_h = stroke_height(path, defaults)
     nodes = {}
-    for position, (_, kind, _, data) in enumerate(path_nodes(path)):
+    items = path_nodes(path)
+    for position, (_, kind, _, data) in enumerate(items):
         if kind == OFFCURVE:
             continue
         nib = nib_of(data, base_w, base_h, defaults.nib_angle)
@@ -5062,7 +5117,8 @@ def _source_values(path, defaults, key=None):
             corner_offset_of(data, 'left'), corner_offset_of(data, 'right'),
             corner_handle_of(data, 'left', True), corner_handle_of(data, 'left', False),
             corner_handle_of(data, 'right', True), corner_handle_of(data, 'right', False),
-            join_of(data), bevel_angle_of(data), _after_size(data, base_w, base_h),
+            join_of(data), bevel_angle_of(data),
+            _after_size(items, position, bool(path.closed), base_w, base_h),
             miter_limit_of(data), fold_round_of(data), shear_of(data),
             cap_handle_of(data, 'left'), cap_handle_of(data, 'right'))
     # Reuse this decision at every slider position until a master changes.

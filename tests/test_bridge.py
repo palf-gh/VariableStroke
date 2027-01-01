@@ -1847,8 +1847,10 @@ class BridgeTests(unittest.TestCase):
         path.attributes[bridge.STROKE_WIDTH_KEY] = 40
         path.attributes[bridge.STROKE_HEIGHT_KEY] = 20
         Layer([path])
-        self.assertEqual(bridge.after_handles(path), [])  # a plain miter has none
         corner = path.nodes[1]
+        # A plain miter has them once it is selected or has a size after it.
+        self.assertEqual(bridge.after_handles(path), [])
+        self.assertEqual(len(bridge.after_handles(path, selected=[corner])), 1)
         corner.userData[bridge.JOIN_KEY] = 'bevel'
         corner.userData[bridge.SCALE_KEY] = 50
         corner.userData[bridge.HEIGHT_SCALE_KEY] = 150
@@ -2137,10 +2139,9 @@ class BridgeTests(unittest.TestCase):
         corner[bridge.SCALE_KEY] = 50
         corner[bridge.AFTER_SCALE_KEY] = 100
         Layer([path])
-        # A miter keeps one size at the node: the size after it only counts for a bevel.
-        segments = bridge.segments_for_path(path)
+        segments = bridge.segments_for_path(path)  # a plain miter does too
         self.assertEqual(segments[0][3][0], 20.0)
-        self.assertEqual(segments[1][2][0], 20.0)
+        self.assertEqual(segments[1][2][0], 40.0)
         corner[bridge.JOIN_KEY] = 'bevel'
         segments = bridge.segments_for_path(path)
         self.assertEqual(segments[0][3][0], 20.0)  # before the corner: 50 %
@@ -2148,6 +2149,80 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(segments[1][2][1], 40.0)  # its height shares the width's percent
         corner[bridge.AFTER_HEIGHT_SCALE_KEY] = 25
         self.assertEqual(bridge.segments_for_path(path)[1][2][1], 10.0)
+
+    @staticmethod
+    def _sized_path(points, sizes, closed=False):
+        """A path with (percent, percent after or None) at each node."""
+        path = Path([Node(*point) for point in points], closed)
+        for node, (size, after) in zip(path.nodes, sizes):
+            node.userData.clear()
+            node.userData[bridge.SCALE_KEY] = size
+            if after is not None:
+                node.userData[bridge.AFTER_SCALE_KEY] = after
+        path.attributes[bridge.STROKE_WIDTH_KEY] = 100
+        path.attributes[bridge.STROKE_HEIGHT_KEY] = 100
+        Layer([path])
+        return path
+
+    def _edges(self, path):
+        return [pair for _, pair in bridge.edges_for_path(path)]
+
+    def _assert_points(self, actual, expected):
+        for a, b in zip(actual, expected):
+            self.assertAlmostEqual(a[0], b[0], places=1)
+            self.assertAlmostEqual(a[1], b[1], places=1)
+
+    def test_pointed_apex_joins_a_thin_and_a_thick_stem_from_either_side(self):
+        points = [(0, 0), (300, 700), (600, 0)]
+        for sizes, outer, inner in (
+                (((30, None), (30, 100), (100, None)), (319.0, 782.5), (281.0, 617.5)),
+                (((100, None), (100, 30), (30, None)), (281.0, 782.5), (319.0, 617.5))):
+            path = self._sized_path(points, sizes)
+            self._assert_points(self._edges(path)[1], (outer, inner))
+
+    def test_flat_apex_stays_level_between_unequal_stems(self):
+        points = [(0, 0), (200, 660), (220, 660), (420, 0)]
+        for thin, thick, left, right, inner in (
+                (30, 100, 190.4, 266.2, (191.7, 580.9)),
+                (100, 30, 153.8, 229.6, (228.3, 580.9))):
+            path = self._sized_path(points, ((thin, None), (thin, 40), (40, thick), (thick, None)))
+            edges = self._edges(path)
+            self._assert_points(edges[1], ((left, 680.0), inner))
+            self._assert_points(edges[2], ((right, 680.0), inner))
+
+    def test_size_after_counts_only_at_a_corner(self):
+        straight = self._sized_path([(0, 0), (0, 100), (1, 200)],
+                                    ((50, 100), (50, 100), (50, None)))
+        for segment in bridge.segments_for_path(straight):  # an end and a straight node
+            self.assertEqual(segment[2][0], 50.0)
+        self.assertEqual(bridge.after_handles(straight), [])
+        self.assertEqual(bridge.after_handles(straight, selected=straight.nodes), [])
+
+    def test_reversed_path_exchanges_the_sizes_around_a_corner(self):
+        path = self._sized_path([(0, 0), (200, 660), (220, 660), (420, 0)],
+                                ((30, None), (30, 40), (40, 100), (100, None)))
+        def sizes():
+            return [(s[2][0], s[3][0]) for s in bridge.segments_for_path(path)]
+        before = sizes()
+        self.assertEqual(before, [(30.0, 30.0), (40.0, 40.0), (100.0, 100.0)])
+        path.nodes.reverse()
+        bridge.reverse_stroke_data(path)
+        self.assertEqual(sizes(), before[::-1])
+        path.nodes.reverse()
+        bridge.reverse_stroke_data(path)
+        self.assertEqual(sizes(), before)
+
+    def test_sizes_around_a_plain_corner_interpolate(self):
+        points = [(0, 0), (200, 660), (220, 660), (420, 0)]
+        light = self._sized_path(points, ((20, None), (20, 30), (30, 60), (60, None))).parent
+        bold = self._sized_path(points, ((40, None), (40, 50), (50, 140), (140, None))).parent
+        target = self._sized_path(points, ((100, None),) * 4).parent
+        glyph = types.SimpleNamespace(layers={'a': light, 'b': bold},
+                                      userData={bridge.GLYPH_KEY: True})
+        self.assertTrue(bridge.interpolate_layer(target, glyph, {'a': 0.5, 'b': 0.5}))
+        self.assertEqual([(round(s[2][0], 3), round(s[3][0], 3))
+                          for s in bridge.segments_for_path(target.paths[0])],
+                         [(30.0, 30.0), (40.0, 40.0), (100.0, 100.0)])
 
     def test_bevel_cuts_the_outer_corner_and_other_masters_keep_the_structure(self):
         def layer(bevel):

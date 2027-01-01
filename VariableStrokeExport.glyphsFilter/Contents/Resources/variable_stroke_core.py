@@ -2543,6 +2543,22 @@ def _collapse_side(side, point):
         side.override_piece = ('cubic', (point, point, point, point))
 
 
+def _join_width(sides, widths, k, index):
+    """The stroke's width for joining side k to side `index`: as it arrives, or
+    as it goes on where the size steps up at the corner. A miter is held
+    within a multiple of it, and a hairline meeting a stem must reach as far
+    as the same corner drawn from the stem's side."""
+    count = len(sides)
+    m = k
+    while m != index:
+        following = (m + 1) % count
+        before, after = sides[m].n1, sides[following].n0
+        if abs(before[0] - after[0]) > EPS or abs(before[1] - after[1]) > EPS:
+            return max(widths[k], sides[index].extent(0.0))
+        m = following
+    return widths[k]
+
+
 def _join_chain(sides, widths, closed, breaks=()):
     """Join neighbouring sides. A side swallowed by the corner (see
     _swallows_next, _swallowed_by_next) is skipped: its two neighbours meet each other, and the
@@ -2576,7 +2592,7 @@ def _join_chain(sides, widths, closed, breaks=()):
             j += 1
         index = j % count
         if skipped and index != k:
-            _join(sides[k], sides[index], widths[k])
+            _join(sides[k], sides[index], _join_width(sides, widths, k, index))
             point = sides[k].end
             for s in skipped:
                 _collapse_side(sides[s], point)
@@ -2587,7 +2603,8 @@ def _join_chain(sides, widths, closed, breaks=()):
             else:
                 k = count
         else:
-            _join(sides[k], sides[(k + 1) % count], widths[k])
+            following = (k + 1) % count
+            _join(sides[k], sides[following], _join_width(sides, widths, k, following))
             k += 1
 
 

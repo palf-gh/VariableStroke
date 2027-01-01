@@ -1264,7 +1264,7 @@ _MISSING = object()
 CORNER_FIELDS = {'radius': CORNER_KEY, 'innerRadius': CORNER_INNER_KEY,
                  'tension': CORNER_TENSION_KEY, 'innerTension': CORNER_INNER_TENSION_KEY,
                  'ratio': CORNER_RATIO_KEY, 'innerRatio': CORNER_INNER_RATIO_KEY}
-# Node fields of the size after a bevelled corner and the key each one writes.
+# Node fields of the size after a corner and the key each one writes.
 AFTER_FIELDS = {'scaleAfter': AFTER_SCALE_KEY, 'heightScaleAfter': AFTER_HEIGHT_SCALE_KEY}
 # Cap fields of the angle the outline leaves each cap corner along: (at end, side).
 TANGENT_FIELDS = {'startLeftTangent': (False, 'left'), 'startRightTangent': (False, 'right'),
@@ -3148,7 +3148,7 @@ class VariableStrokeTool(SelectTool):
                                     callback=self.joinFromInspector_, sizeStyle='small')
         node.bevelAngleField = SteppingEditText((544, 0, 40, 19), sizeStyle='small')
         node.bevelAngleUnit = TextBox((586, 4, 10, 14), '°', sizeStyle='small')
-        # Bevelled corners: the size of the stroke after the corner.
+        # Corners: the size of the stroke after the corner.
         node.afterLabel = TextBox((6, 28, 60, 14), _loc('After', '角の後'), sizeStyle='small')
         node.scaleAfterLabel = TextBox((66, 28, 24, 14), _loc('W', '幅'), sizeStyle='small')
         node.scaleAfterField = SteppingEditText((91, 24, 43, 19), sizeStyle='small')
@@ -4281,8 +4281,9 @@ class VariableStrokeTool(SelectTool):
                     _number_or_none(data.get(AFTER_HEIGHT_SCALE_KEY)),
                     miter_limit_of(data), fold_round_of(data), shear_of(data),
                     node in selected and (_outline_handles_shifted(data) or
-                                          _cap_handles_shifted(getattr(node, 'parent', None), node)))
-                    for node, data, _ in entries)
+                                          _cap_handles_shifted(getattr(node, 'parent', None), node)),
+                    not endpoint and bool(join_of(data) or not getattr(node, 'smooth', False)))
+                    for node, data, endpoint in entries)
             else:
                 details = (tuple((corner_on_of(data),
                                   tuple(sorted((corner_spec_of(data) or {}).items())),
@@ -4527,8 +4528,8 @@ class VariableStrokeTool(SelectTool):
     @objc.python_method
     def _show_node_tab(self, tab, editable, details):
         (scales, height_scales, offsets, rotations, rotation_overridden, joins, bevel_angles,
-         scales_after, height_scales_after, limits, fold_rounds, shears, handle_shifts) = \
-            [list(column) for column in zip(*details)] or ([],) * 13
+         scales_after, height_scales_after, limits, fold_rounds, shears, handle_shifts,
+         corners) = [list(column) for column in zip(*details)] or ([],) * 14
         tab.handleReset.enable(editable and any(handle_shifts))
         tab.join.enable(editable)
         # The angle field: bevels only; empty for the automatic cut (or mixed values).
@@ -4558,15 +4559,14 @@ class VariableStrokeTool(SelectTool):
         tab.rotationField.set(('%g' % rotations[0]) if _same(rotations) else '')
         tab.rotationField.getNSTextField().setTextColor_(
             NSColor.labelColor() if any(rotation_overridden) else NSColor.secondaryLabelColor())
-        # After a cut corner: empty where the stroke goes on as before it.
-        bevelled = bool(joins) and all(joins)
+        # After a corner: empty where the stroke goes on as before it.
+        turning = bool(corners) and all(corners)
         for field, values in ((tab.scaleAfterField, scales_after),
                               (tab.heightScaleAfterField, height_scales_after)):
-            field.enable(editable and bevelled)
-            field.set(('%g' % values[0]) if bevelled and _same(values) else '')
-        tab.afterHint.set('' if bevelled else
-                          _loc('After: bevels and limited miters',
-                               '角の後：ベベルと上限ありのマイター'))
+            field.enable(editable and turning)
+            field.set(('%g' % values[0]) if turning and _same(values) else '')
+        tab.afterHint.set('' if turning else
+                          _loc('After: corner nodes only', '角の後：角のノードのみ'))
 
     @objc.python_method
     def _show_virtual_tab(self, tab, editable, spec):
@@ -5265,15 +5265,15 @@ class VariableStrokeTool(SelectTool):
                 yield path, node, on_curve[node], pair
 
     @objc.python_method
-    def _after_handles(self, strokes, defaults):
-        """[(path, handle, left, right)] for the stroke's size after each cut
-        corner (see after_handles), drawn a little along the way it goes on so
+    def _after_handles(self, strokes, defaults, selected):
+        """[(path, handle, left, right)] for the stroke's size after each
+        corner that has handles for it (see after_handles), drawn a little along the way it goes on so
         they stand apart from the node's own width handles."""
         shift = 10.0 / self._scale()
         result = []
         for path, items in strokes:
             try:
-                handles = after_handles(path, defaults, items)
+                handles = after_handles(path, defaults, items, selected)
             except ValueError:
                 continue
             for handle in handles:
@@ -5660,8 +5660,8 @@ class VariableStrokeTool(SelectTool):
             for handle in (left, right):
                 NSBezierPath.bezierPathWithOvalInRect_(((handle[0]-radius, handle[1]-radius),
                                                         (radius*2, radius*2))).fill()
-        # After a cut corner: squares for the size the stroke goes on with.
-        for _, _, left, right in self._after_handles(strokes, defaults):
+        # After a corner: squares for the size the stroke goes on with.
+        for _, _, left, right in self._after_handles(strokes, defaults, selected):
             color.colorWithAlphaComponent_(0.5).set()
             line = NSBezierPath.bezierPath()
             line.moveToPoint_(left)
@@ -6052,10 +6052,14 @@ class VariableStrokeTool(SelectTool):
                     return
             selected = set(layer.selection)
             handles = list(self._handles(strokes, defaults))
-            for path, handle, left, right in self._after_handles(strokes, defaults):
+            for path, handle, left, right in self._after_handles(strokes, defaults, selected):
                 for spot in (left, right):
-                    if length(sub(point, spot)) > threshold:
+                    distance = length(sub(point, spot))
+                    if distance > threshold:
                         continue
+                    if any(length(sub(point, other)) < distance
+                           for _, _, _, pair in handles for other in pair):
+                        continue  # on a node's own width handle beside it
                     middle = mul(add(left, right), 0.5)
                     direction = unit(sub(spot, middle))
                     near = length(sub(spot, middle))
