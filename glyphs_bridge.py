@@ -2624,6 +2624,10 @@ def _glyph_has_corners(path, key=GLYPH_CORNERS_KEY):
     glyph = getattr(layer, 'parent', None) if layer is not None else None
     if glyph is None:
         return False
+    return _glyph_flag(glyph, key)
+
+
+def _glyph_flag(glyph, key):
     try:
         data = glyph.pyobjc_instanceMethods.userData()
         return data is not None and flag(data.objectForKey_(key))
@@ -3627,8 +3631,9 @@ def cleanup_legacy_layer(layer):
 class _MovingOutlines:
     """Share expanded paths between frames of the same drag gesture."""
 
-    def __init__(self, cache):
-        self.cache = cache
+    def __init__(self, cache, exact=False):
+        """`exact`: reuse only where the stroke stands, not moved."""
+        self.cache, self.exact = cache, exact
         self.pending = {}
         self.reused = set()
 
@@ -3644,7 +3649,7 @@ class _MovingOutlines:
         if key is None:
             return None
         entry = self.cache.get(index)
-        if entry is None or entry[0] != key:
+        if entry is None or entry[0] != key or self.exact and entry[1] != origin:
             self.pending[id(path)] = (index, key, origin)
             return None
         _, old_origin, outlines = entry
@@ -3666,17 +3671,108 @@ class _MovingOutlines:
                 self.cache[index] = key, origin, [outline.copy() for outline in outlines]
 
 
+_PART_OUTLINES = collections.OrderedDict()  # (glyph, layer id): (parts content, cache)
+_PART_OUTLINES_SIZE = 8
+
+
+def part_outline_cache(layer):
+    """A cache for expand_layer(part_cache=...) that keeps the strokes with corner
+    or cap parts of an edited layer finished, parts included, until the stroke
+    or a part changes: Glyphs takes longer to attach a part than the stroke
+    takes. None for a layer without parts."""
+    try:
+        content = _part_content([layer])
+        if not content:
+            return None
+        key = (_font_key(layer.parent), str(layer.layerId))
+        with _CACHE_LOCK:
+            kept = _PART_OUTLINES.get(key)
+        if kept is None or kept[0] != content:
+            kept = (content, {})
+            _remember(_PART_OUTLINES, _PART_OUTLINES_SIZE, key, kept)
+        return kept[1]
+    except Exception:
+        return None  # plain objects (tests), detached layers
+
+
+# Finished preview outlines by the stroke's place (glyph, layer, shape index),
+# with what they were made from. Only one stroke changes in a frame of a drag,
+# and each frame asks twice for all of them (Glyphs' preview and Stem
+# Thickness): one call describing a path tells that its outline still holds,
+# where reading its nodes takes several calls for each.
+_KEPT_STROKES = collections.OrderedDict()
+_KEPT_STROKES_SIZE = 2048
+
+
+class _KeptStrokes(object):
+    def __init__(self, layer, glyph_on, defaults):
+        self.place = None
+        try:
+            from Foundation import NSArray
+            self._array = NSArray
+            glyph = layer.parent
+            if glyph is None or _glyph_flag(glyph, GLYPH_CROSSINGS_KEY):
+                return  # joined crossings follow every other master
+            # Corners in other masters are read once per change too, see
+            # _rounded_elsewhere.
+            change = str(glyph.lastChange) if any(
+                _glyph_flag(glyph, key) for key in (GLYPH_CORNERS_KEY, GLYPH_BEVELS_KEY)) else None
+            self.context = (glyph_on, defaults.key(), repr(profiles(font_of(glyph))),
+                            _described(_kept_store(layer)), str(glyph.name), change)
+            self.place = (_font_key(glyph), str(layer.layerId))
+        except Exception:
+            self.place = None  # plain objects (tests), detached layers
+
+    def find(self, index, path, moving):
+        """(known, outlines): None for a path that is no stroke."""
+        self.content = None
+        if self.place is None:
+            return False, None
+        try:
+            self.content = path.pyobjc_instanceMethods.propertyListValueFormat_(3)
+        except Exception:
+            return False, None
+        self.writes = _BOOKKEEPING[0]
+        with _CACHE_LOCK:
+            entry = _KEPT_STROKES.get(self.place + (index,))
+        if entry is None or entry[0] != self.context or entry[1] != self.content:
+            return False, None
+        if entry[3] and moving:
+            return False, None  # _MovingOutlines keeps the attached parts as well
+        return True, None if entry[2] is None else self._copies(entry[2])
+
+    def _copies(self, outlines):
+        return list(self._array.alloc().initWithArray_copyItems_(outlines, True))
+
+    def keep(self, index, path, outlines):
+        if self.content is None or _BOOKKEEPING[0] != self.writes:
+            return  # reading it bound anchors: the path was another before
+        _remember(_KEPT_STROKES, _KEPT_STROKES_SIZE, self.place + (index,),
+                  (self.context, self.content,
+                   None if outlines is None else self._copies(outlines),
+                   bool(path.attributes.get(STROKE_COMPONENTS_KEY))))
+
+
 def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=False, moving=None):
     if defaults is None:
         defaults = layer_defaults(layer)
     if glyph_on is False:
         return []
     plan = []
+    kept = None if blends or upright else _KeptStrokes(layer, glyph_on, defaults)
     for index, path in enumerate(list(layer.shapes)):
         if not isinstance(path, GSPath):
             continue
+        if kept is not None:
+            known, outlines = kept.find(index, path, moving is not None)
+            if known:
+                if outlines is not None:
+                    plan.append((path, outlines))
+                continue
         if generated(path) or is_outline(path) or plain_fill(path) or \
                 not (glyph_on or enabled(path)):
+            if kept is not None:
+                kept.keep(index, path, None)
             continue
         with PROFILE.section('read nodes (prepare)'):
             items = path_nodes(path)  # read once for the check and the outline
@@ -3696,9 +3792,12 @@ def _expansion_plan(layer, glyph_on=None, defaults=None, blends=False, upright=F
                                                        upright=upright)))
                 continue
         try:
-            plan.append((path, _outline_paths(path, defaults, items, upright)))
+            outlines = _outline_paths(path, defaults, items, upright)
         except ValueError:
             continue
+        if kept is not None:
+            kept.keep(index, path, outlines)
+        plan.append((path, outlines))
     if upright:
         # Match the dominant existing fill's outer contour, including fonts
         # whose paths use the opposite convention to Glyphs' default.
@@ -4536,6 +4635,72 @@ def _apply_plan(layer, plan, defaults=None, reused=()):
     return len(plan)
 
 
+def _part_content(layers):
+    """All that the corner and cap parts attached to `layers` are drawn from, to
+    compare (==): the glyphs they name, with whatever those are built of, and the
+    grid Glyphs rounds to. () without parts; None where it cannot be told."""
+    names = []
+    for layer in layers:
+        for path in layer.paths:
+            for spec in path.attributes.get(STROKE_COMPONENTS_KEY) or ():
+                names.append(str(spec['name']))
+    if not names:
+        return ()
+    font = font_of(layers[0].parent)
+    if font is None:
+        return None
+    content, seen = [float(font.grid), float(font.gridSubDivision)], set()
+    while names:
+        name = names.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if len(seen) > _PART_GLYPHS:
+            return None
+        part = font.glyphs[name]
+        if part is None:
+            content.append((name, None))
+            continue
+        if glyph_enabled(part):
+            return None  # a part made of strokes follows the masters' defaults too
+        for layer in part.layers:
+            names.extend(str(item.componentName) for item in layer.components)
+            names.extend(str(hint.name) for hint in layer.hints or () if hint.name)
+        content.append((name, [layer.pyobjc_instanceMethods.propertyListValueFormat_(3)
+                               for layer in part.layers]))
+    return content
+
+
+_PART_GLYPHS = 12  # more part glyphs than this on one glyph: not compared
+_CONTENT_LAYERS = 8  # more sibling layers than this cost as much as expanding
+
+
+def outline_content(layer, defaults):
+    """All that expand_layer reads for `layer`, to compare (==) with a later
+    call, or None where that cannot be told cheaply.
+
+    Glyphs describes a whole layer in one call, where reading its nodes takes
+    several per node. Each of those lets go of Python's lock, and waits for it
+    again while an instance is interpolated in the background."""
+    try:
+        glyph = layer.parent
+        layers = [layer]
+        if any(_glyph_flag(glyph, key) for key in
+               (GLYPH_CORNERS_KEY, GLYPH_BEVELS_KEY, GLYPH_CROSSINGS_KEY)):
+            # Corners also follow the other masters (see corner_specs).
+            layers += [other for other in glyph.layers if other.layerId != layer.layerId]
+            if len(layers) > _CONTENT_LAYERS + 1:
+                return None
+        # Corner and cap parts are drawn from other glyphs.
+        parts = None if len(layer.hints) else _part_content([layer])
+        if parts is None:
+            return None
+        return (defaults.key(), repr(profiles(font_of(glyph))), parts,
+                [item.pyobjc_instanceMethods.propertyListValueFormat_(3) for item in layers])
+    except Exception:
+        return None  # plain objects (tests), detached layers
+
+
 def _install_preview_outlines(layer, plan, defaults, upright, reused):
     # Decompose in font contour order, then restore the preview winding.
     flipped = []
@@ -4553,7 +4718,7 @@ def _install_preview_outlines(layer, plan, defaults, upright, reused):
 
 
 def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=False,
-                 merge_fills=False, move_cache=None):
+                 merge_fills=False, move_cache=None, part_cache=None):
     """Replace every centerline in `layer` by its Bézier outline.
 
     Glyphs calls this on the throwaway copy it prepares for preview, inactive
@@ -4574,7 +4739,12 @@ def expand_layer(layer, glyph_on=None, defaults=None, blends=False, upright=Fals
     `upright`: turn the outlines as fonts expect (conversion, export); the
     preview keeps them as built (see generated_paths).
     """
-    moving = _MovingOutlines(move_cache) if move_cache is not None and not (upright or blends) else None
+    moving = None
+    if not (upright or blends):
+        if move_cache is not None:
+            moving = _MovingOutlines(move_cache)
+        elif part_cache is not None:
+            moving = _MovingOutlines(part_cache, exact=True)
     reused = moving.reused if moving is not None else ()
     with PROFILE.section('prepare stroke outlines'):
         plan = _expansion_plan(layer, glyph_on, defaults, blends, upright, moving)
@@ -4721,7 +4891,10 @@ def _replace_user_data(node, data):
 # style (about 20 entries a glyph), and with any fixed size a font with more
 # glyphs than fit would find none left by the next style.
 _SOURCE_OUTLINES = collections.OrderedDict()
-_SOURCE_OUTLINES_SIZE = 4096
+# Room for every stroke of a font: an instance reads two entries per stroke and
+# master, and a table smaller than one pass over the font never finds any again
+# (105 stroke glyphs with 8 masters take 9500, about 4 KB each).
+_SOURCE_OUTLINES_SIZE = 32768
 _EXPORT_HOLDS = {}  # token: time held (see hold_export_caches)
 _EXPORT_HOLD_LIMIT = 3600.0  # seconds; a hold never released (failed export) lapses
 _BLENDS = collections.OrderedDict()
@@ -4969,6 +5142,11 @@ def interpolate_layer(layer, glyph, interpolation, cache_key=None, glyph_key=Non
         # A master's own layer (Variable Font Preview hands those over at a
         # master): what it holds is the master's design, never to be written.
         return False
+    if glyph is not None and not glyph_enabled(glyph):
+        # Every glyph of a converted export copy (Preview Text makes one after
+        # each edit), and glyphs without strokes: only the state is to be told.
+        layer.userData[LAYER_STATE_KEY] = False
+        return True
     if cache_key is not None:
         with _CACHE_LOCK:
             cached = _INTERPOLATIONS.get(cache_key)
@@ -5462,27 +5640,34 @@ def convert_layer(layer, keep_marks=True):
 
     Export copies keep the outline marks so no later step expands them again;
     a conversion the user asks for (keep_marks=False) leaves plain paths.
+
+    On export only paths that are strokes themselves count: the strokes became
+    outlines before (convert_glyph_cached), and by now Glyphs may have put the
+    paths of components among them. Those belong to other glyphs, which need not
+    be stroke glyphs, while the glyph Glyphs built for the style is still ON.
     """
     state = layer_state(layer)
     if state is False:
         return 0
     cleanup_legacy_layer(layer)
-    count = expand_layer(layer, glyph_on=state, upright=True)
+    count = expand_layer(layer, glyph_on=None if keep_marks else state, upright=True)
     if not keep_marks:
         _unmark(layer)
         layer.userData[LAYER_STATE_KEY] = False
     return count
 
 
-def convert_glyph(glyph, keep_marks=True):
+def convert_glyph(glyph, keep_marks=True, own_strokes=False):
     """Convert every layer of a glyph. All outlines are computed before any layer
-    changes, because each layer looks at the others to keep corners compatible."""
+    changes, because each layer looks at the others to keep corners compatible.
+    `own_strokes`: only paths that are strokes themselves (see convert_layer)."""
     if not glyph_enabled(glyph):
         return 0
     layers = list(glyph.layers)
     for layer in layers:
         cleanup_legacy_layer(layer)
-    plans = [(layer, _expansion_plan(layer, True, upright=True)) for layer in layers]
+    plans = [(layer, _expansion_plan(layer, None if own_strokes else True, upright=True))
+             for layer in layers]
     count = sum(_install_preview_outlines(layer, plan, None, True, ()) for layer, plan in plans)
     if not keep_marks:
         for layer in layers:
@@ -5529,11 +5714,50 @@ def _shape_signature(shape):
             None if profile is None else repr(profile))
 
 
-def _glyph_signature(glyph):
+def _plist_digest(value):
+    """A digest of what Glyphs describes as a property list, None if it is none."""
+    from Foundation import NSPropertyListSerialization
+    data, _ = NSPropertyListSerialization.dataWithPropertyList_format_options_error_(
+        value, 100, 0, None)  # XML: its keys are sorted
+    return None if data is None else hashlib.blake2b(data, digest_size=20).digest()
+
+
+def _described_signature(glyph, parts):
+    """_glyph_signature from Glyphs' own description of each layer: one call,
+    where reading the nodes takes several for each. None where that fails."""
+    try:
+        layers = []
+        for layer in glyph.layers:
+            digest = _plist_digest(layer.pyobjc_instanceMethods.propertyListValueFormat_(3))
+            if digest is None:
+                return None
+            layers.append((str(layer.layerId), str(layer.associatedMasterId), str(layer.name),
+                           digest, layer_defaults(layer).key()))
+        described = []
+        for part in parts:
+            if isinstance(part, tuple) and part[1] is not None:
+                part = (part[0], [_plist_digest(item) for item in part[1]])
+                if None in part[1]:
+                    return None
+            described.append(part)
+        # A profile id stands for the font's profile, which can change under it.
+        profiles_used = [repr(path_profile(path)) for layer in glyph.layers
+                         for path in layer.paths if profile_id(path) is not None]
+    except Exception:
+        return None  # plain objects (tests)
+    contents = (str(glyph.name), _stored(glyph, 'userData'), layers, described, profiles_used)
+    return hashlib.blake2b(repr(contents).encode('utf-8', 'surrogatepass'),
+                           digest_size=20).digest()
+
+
+def _glyph_signature(glyph, parts=()):
     """What convert_glyph reads from a glyph, as a digest of: per layer its
     identity, settings, master defaults and every path's nodes (positions,
     types, userData), attributes and width profile. (The contents themselves
-    took more memory than the outlines they keep.)"""
+    took more memory than the outlines they keep.) `parts`: see _part_content."""
+    described = _described_signature(glyph, parts)
+    if described is not None:
+        return described
     layers = []
     for layer in glyph.layers:
         defaults = layer_defaults(layer)
@@ -5542,7 +5766,8 @@ def _glyph_signature(glyph):
                        _stored(layer, 'attributes'), _stored(layer, 'userData'),
                        defaults.key(),
                        tuple(_shape_signature(shape) for shape in list(layer.shapes))))
-    contents = (getattr(glyph, 'name', None), _stored(glyph, 'userData'), tuple(layers))
+    contents = (getattr(glyph, 'name', None), _stored(glyph, 'userData'), tuple(layers),
+                repr(parts))
     return hashlib.blake2b(repr(contents).encode('utf-8', 'surrogatepass'),
                            digest_size=20).digest()
 
@@ -5557,21 +5782,36 @@ def _position_of(shapes, path):
 def convert_glyph_cached(glyph, before_computing=None):
     """convert_glyph(glyph) for export copies, taking the outlines of an alike
     glyph converted before. `before_computing(glyph)` runs only when the outlines
-    are computed (reports that the first style already gave). (count, reused)."""
+    are computed (reports that the first style already gave). (count, reused).
+
+    The copy is switched OFF then: it holds outlines only, so nothing has to be
+    carried over when Glyphs interpolates it (see interpolate_layer)."""
     if not glyph_enabled(glyph):
         return 0, False
+    result = _convert_glyph_cached(glyph, before_computing)
+    glyph.userData[GLYPH_KEY] = False
+    return result
+
+
+def _convert_glyph_cached(glyph, before_computing):
     started = time.perf_counter()
     layers = list(glyph.layers)
     for layer in layers:
         cleanup_legacy_layer(layer)
-    # Component glyph edits can change the outline without editing this glyph.
-    if any(path.attributes.get(STROKE_COMPONENTS_KEY)
-           for layer in layers for path in layer.paths) or any(
-               getattr(layer, 'hints', ()) for layer in layers):
+    # Part glyph edits can change the outline without editing this glyph.
+    parts = None
+    if not any(getattr(layer, 'hints', ()) for layer in layers):
+        try:
+            parts = _part_content(layers)
+        except Exception:
+            parts = None  # plain objects (tests)
+    if parts is None:
         if before_computing is not None:
             before_computing(glyph)
-        return convert_glyph(glyph), False
-    key = _glyph_signature(glyph)
+        count = convert_glyph(glyph)
+        _count_conversion(started, False)
+        return count, False
+    key = _glyph_signature(glyph, parts)
     found, done, mine = _kept_conversion(key)
     if found is None and not mine:
         done.wait(_CONVERTING_WAIT)  # lets go of Python's lock while it waits
@@ -5617,6 +5857,25 @@ def _reuse_conversion(layers, found):
     return count
 
 
+def _conversion_steps(before, after, plan):
+    """((shape index, the outlines added in its place), ...) that turn the shapes
+    `before` into `after`, with copies of the outlines; None for a conversion
+    that did more than take strokes out and add paths at the end. (Read once the
+    corner and cap parts are on: those change the outlines and can add paths.)"""
+    removed = [_position_of(before, path) for path, _ in plan]
+    if None in removed:
+        return None
+    left = [shape for index, shape in enumerate(before) if index not in removed]
+    added = after[len(left):]
+    if len(after) < len(left) or any(a is not b and a != b for a, b in zip(after, left)) or \
+            not all(isinstance(new, GSPath) and hasattr(new, 'copy') for new in added):
+        return None
+    if not removed:
+        return () if not added else None
+    return tuple((index, ()) for index in removed[:-1]) + (
+        (removed[-1], tuple(new.copy() for new in added)),)
+
+
 def _compute_conversion(glyph, layers, key, before_computing, started):
     if before_computing is not None:
         before_computing(glyph)
@@ -5624,20 +5883,13 @@ def _compute_conversion(glyph, layers, key, before_computing, started):
     plans = [(layer, _expansion_plan(layer, True, upright=True)) for layer in layers]
     # A run that bound virtual anchors wrote to the glyph after it was read.
     record = [] if _BOOKKEEPING[0] == writes else None
-    for layer, plan in (plans if record is not None else ()):
-        shapes = list(layer.shapes)
-        steps = []
-        for path, replacements in plan:
-            index = _position_of(shapes, path)
-            if index is None or not all(hasattr(new, 'copy') for new in replacements):
-                steps = None
-                break
-            steps.append((index, tuple(replacement.copy() for replacement in replacements)))
-        if steps is None:
-            record = None
-            break
-        record.append(tuple(steps))
-    count = sum(_install_preview_outlines(layer, plan, None, True, ()) for layer, plan in plans)
+    count = 0
+    for layer, plan in plans:
+        before = list(layer.shapes)
+        count += _install_preview_outlines(layer, plan, None, True, ())
+        if record is not None:
+            steps = _conversion_steps(before, list(layer.shapes), plan)
+            record = None if steps is None else record + [steps]
     if record is not None:
         with _CONVERSIONS_LOCK:
             _CONVERSIONS[key] = tuple(record)

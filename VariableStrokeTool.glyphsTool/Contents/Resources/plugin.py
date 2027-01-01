@@ -67,7 +67,7 @@ from glyphs_bridge import (CAP_START_KEY, CAP_END_KEY, CAP_START_ANGLE_KEY, CAP_
                            corner_handle_of,
                            corner_on_of, corner_spec_of, copied_contours,
                            copy_stroke_settings, compare_string_suffix, forget_interpolations,
-                           _content_mark, JOIN_KEY, GLYPH_BEVELS_KEY, join_of,
+                           _content_mark, outline_content, part_outline_cache, JOIN_KEY, GLYPH_BEVELS_KEY, join_of,
                            BEVEL_ANGLE_KEY, bevel_angle_of,
                            AFTER_SCALE_KEY, AFTER_HEIGHT_SCALE_KEY, MITER_LIMIT_KEY,
                            miter_limit_of, after_handles, set_after_size,
@@ -2081,6 +2081,12 @@ class VariableStrokeLayerProcessor(NSObject):
 
     @objc.python_method
     def _invalidate_stem_thickness_outline(self):
+        # Glyphs also sends updates that edit nothing (selecting, moving the
+        # mouse): the next request compares the layer before expanding it again.
+        self._stem_thickness_stale = True
+
+    @objc.python_method
+    def _forget_stem_thickness_outline(self):
         self._stem_thickness_cache = None
 
     @objc.python_method
@@ -2130,20 +2136,35 @@ class VariableStrokeLayerProcessor(NSObject):
             glyph = source.parent
             revision = str(glyph.lastChange) if glyph is not None else None
             cached = getattr(self, '_stem_thickness_cache', None)
-            if cached is not None and cached[0] == source and cached[1] == revision:
+            if cached is not None and cached[0] != source:
+                cached = None
+            defaults = content = None
+            if cached is None or cached[1] != revision or \
+                    getattr(self, '_stem_thickness_stale', False):
+                defaults = master_defaults(_master_for(source), layer_is_lowercase(source))
+                # Every frame of a drag differs: comparing would only add to it.
+                dragging = NSEvent.pressedMouseButtons() & 1
+                content = (state, None if dragging else outline_content(source, defaults))
+                if cached is not None and (content[1] is None or cached[3] != content):
+                    cached = None
+                self._stem_thickness_stale = False
+            if cached is not None:
+                if content is not None:
+                    self._stem_thickness_cache = (source, revision, cached[2], content)
                 if cached[2] is not None:
                     request.setObject_forKey_(cached[2], 'outlineLayer')
                 return
-            defaults = master_defaults(_master_for(source), layer_is_lowercase(source))
             with undo_disabled(glyph):
                 outline = source.copy()
                 # GSLayer.copy() detaches the layer from its glyph. Glyphs
                 # needs that parent to find and decompose corner and cap glyphs.
                 outline.setParent_(glyph)
-                expanded = expand_layer(outline, state, defaults, merge_fills=True)
+                expanded = expand_layer(outline, state, defaults, merge_fills=True,
+                                        part_cache=part_outline_cache(source))
             # Mouse movement redraws the reporter without editing the glyph.
-            # Keep one read-only prepared layer and discard it on interface edits.
-            self._stem_thickness_cache = (source, revision, outline if expanded else None)
+            # Keep one read-only prepared layer until what it was made from changes.
+            self._stem_thickness_cache = (source, revision, outline if expanded else None,
+                                          content)
             if expanded:
                 request.setObject_forKey_(outline, 'outlineLayer')
         except Exception:
@@ -2196,7 +2217,8 @@ class VariableStrokeLayerProcessor(NSObject):
             # Do not leave undo targets pointing at temporary outline objects.
             with undo_disabled(layer.parent):
                 expand_layer(layer, state, defaults, blends=instance, merge_fills=True,
-                             move_cache=None if instance else self._move_cache_for(layer))
+                             move_cache=None if instance else self._move_cache_for(layer),
+                             part_cache=None if instance else part_outline_cache(layer))
         except Exception:
             print(traceback.format_exc())
         finally:
@@ -3979,7 +4001,7 @@ class VariableStrokeTool(SelectTool):
 
     @objc.python_method
     def _on_document_closed(self, notification=None):
-        self._layer_processor._invalidate_stem_thickness_outline()
+        self._layer_processor._forget_stem_thickness_outline()
         self._component_source = None
         try:
             document = notification.object()

@@ -37,7 +37,7 @@ def _report_incompatibilities(glyph):
 def _convert_masters(glyph):
     """Expand all layers of a glyph together (corners stay compatible)."""
     _report_incompatibilities(glyph)
-    convert_glyph(glyph)
+    convert_glyph(glyph, own_strokes=True)
 
 
 _LOG = os.path.expanduser('~/Library/Logs/VariableStrokeExport.log')

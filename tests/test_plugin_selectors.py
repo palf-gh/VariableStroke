@@ -216,8 +216,13 @@ class SelectorTests(unittest.TestCase):
             '_glyph_state': lambda layer: True, '_master_for': lambda layer: None,
             'layer_is_lowercase': lambda layer: False, 'master_defaults': lambda *args: None,
             'undo_disabled': lambda glyph: nullcontext(),
+            'outline_content': lambda layer, defaults: content[0],
+            'part_outline_cache': lambda layer: None,
+            'NSEvent': types.SimpleNamespace(pressedMouseButtons=lambda: buttons[0]),
             'expand_layer': lambda layer, *args, **kwargs: prepared.append(layer) or True,
         }
+        buttons = [0]
+        content = [None]  # cannot be told: every update prepares again
         exec(compile(ast.Module(body=methods, type_ignores=[]), str(PLUGIN), 'exec'), namespace)
         glyph = types.SimpleNamespace(lastChange='same timestamp')
         source = types.SimpleNamespace(
@@ -236,6 +241,27 @@ class SelectorTests(unittest.TestCase):
         namespace['_invalidate_stem_thickness_outline'](owner)
         self.assertIsNot(request_outline(), prepared[0])
         self.assertEqual(len(prepared), 2)
+        content[0] = 'shape 1'
+        namespace['_invalidate_stem_thickness_outline'](owner)
+        first = request_outline()
+        self.assertEqual(len(prepared), 3)
+        # An update that edits nothing, then a new time stamp on the same shape.
+        namespace['_invalidate_stem_thickness_outline'](owner)
+        self.assertIs(request_outline(), first)
+        glyph.lastChange = 'later'
+        self.assertIs(request_outline(), first)
+        self.assertEqual(len(prepared), 3)
+        # A drag changes the shape within one time stamp.
+        content[0] = 'shape 2'
+        namespace['_invalidate_stem_thickness_outline'](owner)
+        self.assertIsNot(request_outline(), first)
+        self.assertEqual(len(prepared), 4)
+        # While the button is down nothing is compared, and the first request
+        # after the release prepares the layer once more.
+        for buttons[0], count in ((1, 5), (1, 6), (0, 7), (0, 7)):
+            namespace['_invalidate_stem_thickness_outline'](owner)
+            request_outline()
+            self.assertEqual(len(prepared), count)
 
     def test_component_inspector_preserves_settings_and_rejects_stale_edits(self):
         module = ast.parse(PLUGIN.read_text())
@@ -1241,6 +1267,7 @@ class StrokeFontGateTests(unittest.TestCase):
             _strokes_possible=lambda: True, _known_without_strokes=lambda g: False,
             NSThread=ns(isMainThread=lambda: True), PROFILE=ns(enabled=False),
             _glyph_state=lambda l: True, _master_for=lambda l: None,
+            part_outline_cache=lambda l: None,
             layer_is_lowercase=lambda l: False, master_defaults=lambda *args: ns(),
             LAYER_ITALIC_KEY='italic', LAYER_NIB_ANGLE_KEY='angle',
             _is_instance=lambda l: False, expand_layer=expand,

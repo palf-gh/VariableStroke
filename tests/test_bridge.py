@@ -3333,6 +3333,175 @@ def _copied_path(path):
     return copy
 
 
+class KeptStrokesTests(unittest.TestCase):
+    """The preview and Stem Thickness share each stroke's finished outline."""
+
+    def setUp(self):
+        from unittest.mock import patch
+
+        class Array:
+            alloc = classmethod(lambda cls: cls())
+
+            def initWithArray_copyItems_(self, items, copy):
+                return [Kept(item.made) for item in items]
+
+        class Kept:
+            def __init__(self, made):
+                self.made = made
+
+        class Stroke(Path):
+            @property
+            def pyobjc_instanceMethods(self):
+                return types.SimpleNamespace(propertyListValueFormat_=lambda _: repr(
+                    [(vars(node.position), node.userData) for node in self.nodes]
+                    + [self.attributes]))
+
+        self.made = []
+
+        def outlines(path, defaults, items, upright):
+            self.made.append(path)
+            return [Kept(len(self.made))]
+        self.first, self.second = (Stroke([Node(x, 0), Node(x, 500)]) for x in (0, 200))
+        self.layer = Layer([self.first, self.second])
+        self.layer.layerId = 'm1'
+        self.glyph = self.layer.parent = types.SimpleNamespace(
+            name='a', id='g1', userData={}, lastChange=1, parent=None)
+        self.flags = set()
+        for patcher in (
+                patch.dict(sys.modules, Foundation=types.SimpleNamespace(NSArray=Array)),
+                patch.object(bridge, '_outline_paths', side_effect=outlines),
+                patch.object(bridge, '_font_key', lambda glyph: glyph.id),
+                patch.object(bridge, 'font_of', lambda item: None),
+                patch.object(bridge, 'profiles', lambda font: {}),
+                patch.object(bridge, '_kept_store', lambda layer: None),
+                patch.object(bridge, '_glyph_flag', lambda glyph, key: key in self.flags)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        bridge._KEPT_STROKES.clear()
+        self.addCleanup(bridge._KEPT_STROKES.clear)
+
+    def plan(self, **options):
+        return [kept.made for _, outlines in bridge._expansion_plan(self.layer, True, **options)
+                for kept in outlines]
+
+    def test_only_the_changed_stroke_is_made_again(self):
+        self.assertEqual(self.plan(), [1, 2])
+        self.assertEqual(self.plan(), [1, 2])
+        self.second.nodes[1].position.x += 1
+        self.assertEqual(self.plan(), [1, 3])
+        self.second.nodes[1].userData[bridge.SCALE_KEY] = 80
+        self.assertEqual(self.plan(), [1, 4])
+
+    def test_each_caller_gets_its_own_copies(self):
+        first = bridge._expansion_plan(self.layer, True)
+        first[0][1][0].made = 'changed by the caller'
+        self.assertEqual(self.plan(), [1, 2])
+
+    def test_another_layer_name_or_corner_edit_starts_over(self):
+        self.plan()
+        self.layer.layerId = 'm2'
+        self.assertEqual(self.plan(), [3, 4])
+        self.glyph.name = 'b'
+        self.assertEqual(self.plan(), [5, 6])
+        self.flags.add(bridge.GLYPH_CORNERS_KEY)
+        self.assertEqual(self.plan(), [7, 8])
+        self.glyph.lastChange = 2  # a corner in another master
+        self.assertEqual(self.plan(), [9, 10])
+
+    def test_joined_crossings_are_always_made_again(self):
+        self.flags.add(bridge.GLYPH_CROSSINGS_KEY)
+        self.assertEqual(self.plan(), [1, 2])
+        self.assertEqual(self.plan(), [3, 4])
+
+
+class ExportCopyTests(unittest.TestCase):
+    """What the export filters do to the copies Glyphs hands over."""
+
+    def glyph(self, paths):
+        layer = Layer(paths)
+        layer.layerId = layer.associatedMasterId = layer.name = 'm1'
+        glyph = types.SimpleNamespace(name='a', userData={bridge.GLYPH_KEY: True},
+                                      layers=[layer], parent=None)
+        layer.parent = glyph
+        return glyph, layer
+
+    def test_a_component_of_a_plain_glyph_gets_no_stroke(self):
+        glyph, layer = self.glyph([Path([Node(0, 0), Node(0, 500)])])
+        bridge.convert_glyph_cached(glyph)
+        self.assertEqual([bridge.is_outline(path) for path in layer.paths], [True])
+        # Glyphs decomposes the component, then runs the last filter.
+        part = Path([Node(0, 0), Node(90, 0), Node(90, 90)], closed=True)
+        part.attributes = {}
+        layer.shapes.append(part)
+        before = list(layer.shapes)
+        self.assertEqual(bridge.convert_layer(layer), 0)
+        self.assertEqual(bridge.convert_glyph(glyph), 0)
+        self.assertEqual(layer.shapes, before)
+
+    def test_the_last_filter_leaves_component_paths_in_a_glyph_still_on(self):
+        # The glyph Glyphs builds for a style is ON like the original, with the
+        # components already decomposed among the converted strokes.
+        def shapes():
+            outline, part, stroke = (Path([Node(0, 0), Node(90, 0), Node(90, 90)], closed=True)
+                                     for _ in range(3))
+            outline.attributes = {bridge.OUTLINE_KEY: True}
+            part.attributes = {}
+            return outline, part, stroke
+        for convert in (lambda glyph, layer: bridge.convert_layer(layer),
+                        lambda glyph, layer: bridge.convert_glyph(glyph, own_strokes=True)):
+            outline, part, stroke = shapes()
+            glyph, layer = self.glyph([outline, part, stroke])
+            self.assertEqual(convert(glyph, layer), 1)  # a stroke left over still counts
+            self.assertEqual(layer.shapes[:2], [outline, part])
+            self.assertNotIn(stroke, layer.shapes)
+
+    def test_an_interpolated_copy_is_told_to_hold_no_strokes(self):
+        glyph, layer = self.glyph([Path([Node(0, 0), Node(0, 500)])])
+        bridge.convert_glyph_cached(glyph)
+        part = Path([Node(0, 0), Node(90, 0), Node(90, 90)], closed=True)
+        part.attributes = {}
+        instance = Layer([part])
+        instance.parent = None
+        bridge.interpolate_layer(instance, glyph, {'m1': 1.0})
+        self.assertIs(bridge.layer_state(instance), False)
+        self.assertEqual(bridge.convert_layer(instance), 0)
+
+    def test_steps_replace_strokes_and_keep_the_rest(self):
+        stroke, other, part, outline = Path(), object(), Path(), Path()
+        outline.copy = lambda: 'copy'
+        steps = bridge._conversion_steps
+        self.assertEqual(steps([stroke, other], [other, outline], [(stroke, [outline])]),
+                         ((0, ('copy',)),))
+        self.assertEqual(steps([other], [other], []), ())
+        # A conversion that moved or changed other shapes is not kept.
+        self.assertIsNone(steps([stroke, other], [outline, other], [(stroke, [outline])]))
+        self.assertIsNone(steps([other], [other, outline], []))
+
+    def test_a_kept_stroke_is_reused_only_where_it_stands(self):
+        cache = {}
+
+        class Copyable(Path):
+            def copy(self):
+                return Copyable()
+
+            def applyTransform(self, matrix):
+                self.moved = matrix[4:]
+        stroke = Path([Node(0, 0), Node(0, 500)])
+        defaults = bridge.StrokeDefaults()
+        for exact in (False, True):
+            cache.clear()
+            first = bridge._MovingOutlines(cache, exact)
+            items = bridge.path_nodes(stroke)
+            self.assertIsNone(first.copy_at(0, stroke, items, defaults))
+            first.remember([(stroke, [Copyable()])])
+            again = bridge._MovingOutlines(cache, exact)
+            self.assertEqual(len(again.copy_at(0, stroke, items, defaults)), 1)
+            moved = Path([Node(7, 0), Node(7, 500)])
+            found = bridge._MovingOutlines(cache, exact).copy_at(
+                0, moved, bridge.path_nodes(moved), defaults)
+            self.assertEqual(found is None, exact)
+
+
 class CachedConversionTests(unittest.TestCase):
     """convert_glyph_cached: the export's PreInterpolationFilter in every style."""
 
