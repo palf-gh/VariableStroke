@@ -3902,6 +3902,16 @@ def stroke_component_targets(path, outlines, index, side, defaults=None):
     return None
 
 
+def _component_anchor_indices(nodes):
+    """{anchor: [on-curve indices that carry it]}."""
+    indices = {}
+    for index, node in enumerate(nodes):
+        anchor = node.userData.get(STROKE_COMPONENT_ANCHOR_KEY)
+        if anchor:
+            indices.setdefault(str(anchor), []).append(index)
+    return indices
+
+
 def stroke_component_specs(path):
     """Resolve saved component anchors to the current on-curve indices."""
     raw = path.attributes.get(STROKE_COMPONENTS_KEY) or ()
@@ -3910,18 +3920,17 @@ def stroke_component_specs(path):
     specs = [dict(spec) for spec in raw]
     if not any(spec.get('anchor') for spec in specs):
         return specs
-    indices = {}
-    for index, node in enumerate(node for node in path.nodes if node.type != OFFCURVE):
-        anchor = node.userData.get(STROKE_COMPONENT_ANCHOR_KEY)
-        if anchor:
-            anchor = str(anchor)
-            indices[anchor] = index if anchor not in indices else None
+    indices = _component_anchor_indices(
+        node for node in path.nodes if node.type != OFFCURVE)
     resolved = []
     for spec in specs:
         anchor = spec.get('anchor')
         if anchor:
-            index = indices.get(str(anchor))
-            if index is None:
+            found = indices.get(str(anchor), ())
+            # A copied node brings its anchor along: of several, the one still
+            # at the saved index is meant.
+            index = found[0] if len(found) == 1 else int(spec['node'])
+            if index not in found:
                 continue  # deleted or ambiguous; never jump to a different node
             spec['node'] = index
         resolved.append(spec)
@@ -3936,17 +3945,53 @@ def stroke_component_anchor(node):
     return str(anchor)
 
 
+def _separate_component_anchors(path, raw, nodes):
+    """Nodes that share an anchor (one is a copy of the other): each that has
+    parts, told by their saved index, gets an anchor of its own, and the rest
+    lose theirs. Left alone where no part says which node it is on."""
+    specs = [dict(spec) for spec in raw]
+    changes = []
+    for anchor, found in _component_anchor_indices(nodes).items():
+        if len(found) < 2:
+            continue
+        sharing = [spec for spec in specs if str(spec.get('anchor')) == anchor]
+        used = sorted({int(spec['node']) for spec in sharing}.intersection(found))
+        if sharing and not used:
+            continue
+        changes.append((found, used, sharing))
+    if not changes:
+        return False
+    with _without_undo(_layer_of(path)):
+        for found, used, sharing in changes:
+            for index in found:
+                if used and index == used[0]:
+                    continue  # keeps the anchor
+                del nodes[index].userData[STROKE_COMPONENT_ANCHOR_KEY]
+                if index in used:
+                    anchor = stroke_component_anchor(nodes[index])
+                    for spec in sharing:
+                        if int(spec['node']) == index:
+                            spec['anchor'] = anchor
+        path.attributes[STROKE_COMPONENTS_KEY] = specs
+    return True
+
+
 def bind_stroke_component_anchors(path):
-    """Migrate index-only entries on the editable layer before nodes move."""
+    """Migrate index-only entries on the editable layer before nodes move, and
+    give copied nodes that share an anchor one each."""
     raw = path.attributes.get(STROKE_COMPONENTS_KEY) or ()
-    if not raw or all(spec.get('anchor') for spec in raw):
+    if not raw:
         return False
     nodes = [node for node in path.nodes if node.type != OFFCURVE]
+    separated = _separate_component_anchors(path, raw, nodes)
+    raw = path.attributes.get(STROKE_COMPONENTS_KEY) or ()
+    if all(spec.get('anchor') for spec in raw):
+        return separated
     specs = [dict(spec) for spec in raw]
     legacy = [(spec, int(spec['node'])) for spec in specs if not spec.get('anchor')]
     legacy = [(spec, index) for spec, index in legacy if 0 <= index < len(nodes)]
     if not legacy:
-        return False
+        return separated
     with _without_undo(_layer_of(path)):
         for spec, index in legacy:
             spec['anchor'] = stroke_component_anchor(nodes[index])
@@ -3963,6 +4008,9 @@ def _component_attachments(path, outlines, defaults=None):
             continue
         target = stroke_component_targets(path, outlines, index, side, defaults)
         if target is None:
+            count = sum(1 for node in path.nodes if node.type != OFFCURVE)
+            if side == 'cap' and (path.closed or index not in (0, count - 1)):
+                continue  # the stroke was drawn on from here: no end to cap
             print('Variable Stroke: cannot attach %s at node %d (%s)' % (name, index + 1, side))
             continue
         if flag(spec.get('smooth')):

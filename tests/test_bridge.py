@@ -329,6 +329,36 @@ class BridgeTests(unittest.TestCase):
         path.nodes.insert(2, original)  # an undo restores the same attachment
         self.assertEqual(bridge.stroke_component_specs(path)[0]['node'], 2)
 
+    def test_component_finds_its_node_among_copies_with_the_same_anchor(self):
+        def path(*specs):
+            path = Path([Node(0, 0), Node(0, 500), Node(300, 0), Node(300, 500)])
+            for index in (1, 3):  # one is a copy of the other
+                path.nodes[index].userData[bridge.STROKE_COMPONENT_ANCHOR_KEY] = 'same'
+            path.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+                {'node': node, 'anchor': 'same', 'side': 'left', 'name': '_corner.test'}
+                for node in specs]
+            Layer([path])
+            return path
+        resolved = lambda path: [spec['node'] for spec in bridge.stroke_component_specs(path)]
+        anchors = lambda path: [node.userData.get(bridge.STROKE_COMPONENT_ANCHOR_KEY)
+                                for node in path.nodes]
+        single = path(3)
+        self.assertEqual(resolved(single), [3])  # before the file is ever edited
+        self.assertTrue(bridge.bind_stroke_component_anchors(single))
+        self.assertFalse(bridge.bind_stroke_component_anchors(single))
+        self.assertEqual(anchors(single), [None, None, None, 'same'])
+        single.nodes.insert(1, Node(0, 200))
+        self.assertEqual(resolved(single), [4])
+        both = path(1, 3)
+        self.assertEqual(resolved(both), [1, 3])
+        self.assertTrue(bridge.bind_stroke_component_anchors(both))
+        self.assertEqual(len(set(anchors(both))), 3)
+        both.nodes.insert(0, Node(-50, 0))
+        self.assertEqual(resolved(both), [2, 4])
+        unknown = path(2)  # neither copy is where the part was
+        self.assertEqual(resolved(unknown), [])
+        self.assertFalse(bridge.bind_stroke_component_anchors(unknown))
+
     def test_component_smoothing_rotates_only_the_splice_handle(self):
         class PositionNode(Node):
             @property
