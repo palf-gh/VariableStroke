@@ -1,8 +1,12 @@
 """Union generated stroke contours before Glyphs' export overlap pass."""
+import collections
 import os
 import sys
+import threading
+import time
 
-from glyphs_bridge import OUTLINE_KEY, generated_paths, xy
+from glyphs_bridge import (CONVERSION_STATS, OUTLINE_KEY, _plist_digest, drop_empty_segments,
+                           generated_paths, xy)
 
 
 def _pathops():
@@ -178,3 +182,88 @@ def union_layer_outlines(layer):
     for path in replacements:
         layer.shapes.append(path)
     return len(paths) - len(replacements)
+
+
+# What finish_layer_outlines made, by the outlines it was made from. Preview Text
+# exports the whole font again after each edit, and all glyphs but one come with
+# the same outlines: reading their nodes took most of that time.
+_FINISHED = collections.OrderedDict()
+_FINISHED_SIZE = 20000
+_FINISHED_LOCK = threading.Lock()
+
+
+def _outline_key(path):
+    """A digest of all that `path` holds, or None where it cannot be told."""
+    try:
+        return _plist_digest(path.pyobjc_instanceMethods.propertyListValueFormat_(3))
+    except Exception:
+        return None  # plain objects (tests)
+
+
+def _same(a, b):
+    return a is b or a == b
+
+
+def _finish_steps(before, after, outlines):
+    """(in place, [(shape index, copy of the new path)]) or, where the outlines
+    were all replaced at the end of the shapes, (False, [(None, copy)]); None
+    for a change that is neither. `outlines`: the indices of the outlines."""
+    if len(after) == len(before) and all(
+            i in outlines or _same(a, b) for i, (a, b) in enumerate(zip(before, after))):
+        return True, [(i, after[i].copy()) for i in sorted(outlines)
+                      if not _same(before[i], after[i])]
+    others = [shape for i, shape in enumerate(before) if i not in outlines]
+    if len(after) >= len(others) and all(_same(a, b) for a, b in zip(others, after)):
+        return False, [(None, shape.copy()) for shape in after[len(others):]]
+    return None
+
+
+def finish_layer_outlines(layer, drop_empty=False, merge=True):
+    """Make this plugin's outlines on a throwaway export layer ready for the
+    font: without segments of no length (`drop_empty`, see drop_empty_segments)
+    and united (`merge`, see union_layer_outlines). The result is kept for the
+    next export of the same outlines. Returns whether it was."""
+    from GlyphsApp import GSPath
+    started = time.perf_counter()
+    shapes = list(layer.shapes)
+    outlines = {i for i, shape in enumerate(shapes)
+                if isinstance(shape, GSPath) and shape.attributes.get(OUTLINE_KEY)}
+    if not outlines or not (drop_empty or merge and len(outlines) > 1):
+        return False
+    digests = tuple(_outline_key(shapes[i]) for i in sorted(outlines))
+    key = None if None in digests else (bool(drop_empty), bool(merge), digests)
+    with _FINISHED_LOCK:
+        found = _FINISHED.get(key)
+        if found is not None:
+            _FINISHED.move_to_end(key)
+    if found is not None:
+        # The outlines may stand elsewhere among the shapes than they did.
+        places = sorted(outlines)
+        in_place, steps = found
+        if not in_place:
+            for i in places:
+                layer.shapes.remove(shapes[i])
+        for ordinal, path in steps:
+            if in_place:
+                layer.shapes.remove(shapes[places[ordinal]])
+                layer.shapes.insert(places[ordinal], path.copy())
+            else:
+                layer.shapes.append(path.copy())
+    else:
+        if drop_empty:
+            drop_empty_segments(layer)
+        if merge:
+            union_layer_outlines(layer)
+        steps = None if key is None else _finish_steps(shapes, list(layer.shapes), outlines)
+        if steps is not None:
+            places = {index: ordinal for ordinal, index in enumerate(sorted(outlines))}
+            steps = steps[0], [(places.get(i), path) for i, path in steps[1]]
+            with _FINISHED_LOCK:
+                _FINISHED[key] = steps
+                while len(_FINISHED) > _FINISHED_SIZE:
+                    _FINISHED.popitem(last=False)
+    with _FINISHED_LOCK:
+        CONVERSION_STATS['finished'] += 1
+        CONVERSION_STATS['finished reused'] += int(found is not None)
+        CONVERSION_STATS['finished seconds'] += time.perf_counter() - started
+    return found is not None

@@ -2587,6 +2587,63 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(layer.paths), 1)
         self.assertTrue(layer.paths[0].attributes.get(bridge.OUTLINE_KEY))
 
+    def test_finished_outlines_are_reused_until_an_outline_changes(self):
+        from unittest.mock import patch
+        import outline_union
+
+        def rectangle(x0, y0, x1, y1):
+            points = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+            return [('line', (points[i], points[(i+1) % 4])) for i in range(4)]
+
+        class Copyable(Path):
+            def copy(self):
+                copied = Copyable([Node(*bridge.xy(node), node.type) for node in self.nodes],
+                                  closed=True)
+                copied.attributes = dict(self.attributes)
+                return copied
+
+        def outline(*corners):
+            path = bridge.generated_paths(Path(), contours=[rectangle(*corners)])[0]
+            return Copyable.copy(path)
+        points = lambda layer: [[bridge.xy(node) for node in path.nodes] for path in layer.shapes]
+        plain = Path([Node(0, 0), Node(5, 0), Node(5, 5)], closed=True)
+        plain.attributes = {}
+        united = []
+
+        def union(layer):
+            # As union_layer_outlines: the outlines go, their union comes last.
+            united.append(layer)
+            xs, ys = zip(*(bridge.xy(node) for path in layer.shapes if path is not plain
+                           for node in path.nodes))
+            layer.shapes[:] = [plain, outline(min(xs), min(ys), max(xs), max(ys))]
+        outline_union._FINISHED.clear()
+        self.addCleanup(outline_union._FINISHED.clear)
+        with patch.object(outline_union, 'union_layer_outlines', side_effect=union), \
+                patch.object(Path, 'copy', Copyable.copy, create=True), \
+                patch.object(outline_union, '_outline_key', lambda path: repr(
+                    [(bridge.xy(node), node.type) for node in path.nodes])):
+            def finish(right, order=(0, 1, 2)):
+                shapes = [outline(0, 0, 100, 100), plain, outline(50, 50, right, 150)]
+                layer = Layer([shapes[i] for i in order])
+                return outline_union.finish_layer_outlines(layer), points(layer)
+            first = finish(150)
+            self.assertFalse(first[0])
+            self.assertEqual(finish(150), (True, first[1]))
+            self.assertEqual(finish(150, (1, 0, 2)), (True, first[1]))
+            self.assertEqual(len(united), 1)
+            self.assertEqual(finish(170)[0], False)
+            self.assertEqual(len(united), 2)
+            # Empty segments are dropped in place, wherever the outline stands.
+            for reused, index in ((False, 0), (True, 1)):
+                path = outline(0, 0, 100, 100)
+                path.nodes.insert(2, Node(*bridge.xy(path.nodes[1]), 'line'))
+                layer = Layer([plain])
+                layer.shapes.insert(index, path)
+                self.assertEqual(outline_union.finish_layer_outlines(
+                    layer, drop_empty=True, merge=False), reused)
+                self.assertIs(layer.shapes[1 - index], plain)
+                self.assertEqual(len(layer.shapes[index].nodes), 4)
+
     def test_preview_unions_fill_and_stroke_without_filling_counter(self):
         from outline_union import _pathops
         from variable_stroke_core import _winding

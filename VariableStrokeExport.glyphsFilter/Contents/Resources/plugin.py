@@ -7,8 +7,8 @@ from GlyphsApp import Glyphs
 from GlyphsApp.plugins import FilterWithoutDialog
 from glyphs_bridge import (convert_layer, convert_glyph, convert_glyph_cached,
                            master_incompatibilities, describe_incompatibility,
-                           drop_empty_segments, is_outline, CONVERSION_STATS)
-from outline_union import union_layer_outlines
+                           is_outline, CONVERSION_STATS)
+from outline_union import finish_layer_outlines
 from export_settings import remove_overlap_enabled
 import compatible_quadratic
 
@@ -46,7 +46,7 @@ _log_lock = threading.Lock()
 
 
 def _log_conversions():
-    """The PreInterpolationFilter's work so far (see convert_glyph_cached), when
+    """The filters' work so far (see convert_glyph_cached, finish_layer_outlines), when
     it changed: one line per style that reaches its Filter step."""
     with _log_lock:
         stats = (CONVERSION_STATS['glyphs'], CONVERSION_STATS['reused'],
@@ -56,8 +56,11 @@ def _log_conversions():
         _logged[0] = stats
         try:
             with open(_LOG, 'a') as log:
-                log.write('%s pre-interpolation: %d glyphs, %d reused, %.1f s in all\n'
-                          % ((time.strftime('%m-%d %H:%M:%S'),) + stats))
+                log.write('%s pre-interpolation: %d glyphs, %d reused, %.1f s in all; '
+                          'finished: %d layers, %d reused, %.1f s in all\n'
+                          % ((time.strftime('%m-%d %H:%M:%S'),) + stats + tuple(
+                              CONVERSION_STATS[name] for name in
+                              ('finished', 'finished reused', 'finished seconds'))))
         except Exception:
             pass
 
@@ -83,9 +86,7 @@ class VariableStrokeExport(FilterWithoutDialog):
             # there would change each master's contours on its own, and their
             # segments of no length keep the masters compatible.
             if not inEditView and not _is_master_layer(layer):
-                drop_empty_segments(layer)
-                if remove_overlap_enabled():
-                    union_layer_outlines(layer)
+                finish_layer_outlines(layer, drop_empty=True, merge=remove_overlap_enabled())
 
     @objc.signature(b'v@:@@')
     def processFont_withArguments_(self, font, arguments):
@@ -113,7 +114,7 @@ class VariableStrokeExport(FilterWithoutDialog):
         # compatible until the interpolated layer reaches filter().
         layers = list(glyph.layers)
         if len(layers) == 1 and remove_overlap_enabled():
-            union_layer_outlines(layers[0])
+            finish_layer_outlines(layers[0])
 
     @objc.python_method
     def __file__(self):
