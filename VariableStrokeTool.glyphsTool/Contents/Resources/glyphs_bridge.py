@@ -3975,22 +3975,68 @@ def _component_attachments(path, outlines, defaults=None):
                 if segments and (path.closed or 0 <= k < len(segments)))
         if (stroke_component_options(spec, side)[0] == CUT_ALIGNMENT
                 and stroke_component_can_cut(path, index)):
-            cap = stroke_component_targets(path, outlines, index, 'cap', defaults)
-            if cap is not None:
-                spec['_cut_end'] = xy(cap[2] if cap[1] == target[1] else cap[1])
+            partner = _flat_apex_partner(path, index)
+            if partner is None:
+                cap = stroke_component_targets(path, outlines, index, 'cap', defaults)
+                if cap is not None:
+                    spec['_cut_end'] = xy(cap[2] if cap[1] == target[1] else cap[1])
+            else:
+                other = stroke_component_targets(path, outlines, partner, side, defaults)
+                if other is not None and other[0] == target[0]:
+                    spec['_cut_end'] = xy(other[1])
         attachments.append((spec, *target))
     return attachments
 
 
-# Snap of a corner component that stands on the cut of a line end. Glyphs has no
-# such snap; builds without it read the value as 0, "left".
+# Snap of a corner component that stands on the cut of a line end or on a flat
+# apex. Glyphs has no such snap; builds without it read the value as 0, "left".
 CUT_ALIGNMENT = 16
 
 
+# The short line of a flat apex is at most this share of the strokes beside it.
+_FLAT_APEX_SHARE = 1 / 3.0
+
+
+def _flat_apex_partner(path, index):
+    """The on-curve node at the other end of the flat apex that `index` belongs
+    to, or None: a short line between two long strokes that turn the same way
+    (the top of an A), whose edge ends them as a cut ends a line."""
+    nodes = list(path.nodes)
+    on_curve = [i for i, node in enumerate(nodes) if node.type != OFFCURVE]
+    count, closed = len(on_curve), bool(path.closed)
+    if count < 4 or not 0 <= index < count:
+        return None
+
+    def at(k):
+        return xy(nodes[on_curve[k % count]])
+    best = None
+    for step in (-1, 1):
+        first, last = sorted((index, index + step))
+        if not closed and (first < 1 or last > count - 2):
+            continue
+        if (on_curve[last % count] - on_curve[first % count]) % len(nodes) != 1:
+            continue  # a curve
+        size = length(sub(at(last), at(first)))
+        beside = min(length(sub(at(first), at(first - 1))), length(sub(at(last + 1), at(last))))
+        if size < 1e-6 or size > beside * _FLAT_APEX_SHARE:
+            continue
+        # The ways the strokes arrive and go on, by their handles if any.
+        flat = sub(at(last), at(first))
+        arrive = sub(at(first), xy(nodes[on_curve[first % count] - 1]))
+        leave = sub(xy(nodes[(on_curve[last % count] + 1) % len(nodes)]), at(last))
+        turns = (arrive[0] * flat[1] - arrive[1] * flat[0]) * \
+            (flat[0] * leave[1] - flat[1] * leave[0])
+        if turns > 0 and (best is None or size < best[0]):
+            best = size, (index + step) % count
+    return None if best is None else best[1]
+
+
 def stroke_component_can_cut(path, index):
-    """Whether the on-curve node `index` is a line end, which has a cut."""
+    """Whether the on-curve node `index` has a cut for a part to stand on: a line
+    end, or a corner of a flat apex."""
     count = sum(1 for node in path.nodes if node.type != OFFCURVE)
-    return not path.closed and index in (0, count - 1)
+    return not path.closed and index in (0, count - 1) or \
+        _flat_apex_partner(path, index) is not None
 
 
 def stroke_component_options(spec, side):

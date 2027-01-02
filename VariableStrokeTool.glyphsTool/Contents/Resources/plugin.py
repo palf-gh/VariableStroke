@@ -2279,14 +2279,14 @@ def _selected_component_node(layer, selected):
 
 
 def _stroke_component_modes(on_cut=False):
-    """The snap choices; `on_cut`: for a corner of a line end."""
+    """The snap choices; `on_cut`: for a corner of a line end or a flat apex."""
     modes = [(0, _loc('Left', '左')), (2, _loc('Center', '中央')),
              (1, _loc('Right', '右')), (4, _loc('Fixed', '固定'))]
     return [(CUT_ALIGNMENT, _loc('Cut', '線端'))] + modes if on_cut else modes
 
 
 def _new_component_settings(path, index, side):
-    """A corner part added at a line end stands on its cut."""
+    """A corner part added at a line end or a flat apex stands on its cut."""
     on_cut = side != 'cap' and stroke_component_can_cut(path, index)
     return {'alignment': CUT_ALIGNMENT} if on_cut else {}
 

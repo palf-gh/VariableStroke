@@ -570,7 +570,47 @@ class BridgeTests(unittest.TestCase):
                 if node.type != 'offcurve':
                     self.assertEqual(node.type == 'curve', previous.type == 'offcurve')
 
-    def test_cut_snap_is_only_for_corners_of_line_ends(self):
+    def test_parts_stand_on_a_flat_apex_of_unequal_stems(self):
+        from unittest.mock import patch
+
+        part = [(point, Node(*point, kind)) for point, kind in self.SERIF]
+        for _, node in part:
+            node.smooth = False
+
+        def place(outline, node, point):
+            node.position.x, node.position.y = point
+        defaults = bridge.StrokeDefaults(120, 42)
+        for flip in (False, True):
+            path = Path([Node(31, 0), Node(282, 789), Node(304, 789), Node(555, 0)])
+            for node in path.nodes:
+                node.userData.clear()
+            for node in path.nodes[:2]:
+                node.userData.update({bridge.SCALE_KEY: 35, bridge.HEIGHT_SCALE_KEY: 100})
+            side = 'left'
+            if flip:
+                path.nodes.reverse()
+                side = 'right'
+            path.attributes[bridge.STROKE_COMPONENTS_KEY] = [
+                {'node': node, 'side': side, 'name': '_corner.serif',
+                 'alignment': bridge.CUT_ALIGNMENT} for node in (1, 2)]
+            Layer([path])
+            outlines = bridge.generated_paths(path, defaults)
+            attachments = bridge._component_attachments(path, outlines, defaults)
+            self.assertEqual(len(attachments), 2)
+            top = [x for x, y in (bridge.xy(node) for node in outlines[0].nodes) if y > 809]
+            for spec, outline, first, _ in attachments:
+                with patch.object(bridge, '_square_corner_part', return_value=part), \
+                        patch.object(bridge, '_set_splice_handle', side_effect=place):
+                    self.assertTrue(bridge._attach_on_cut(None, spec, outline, first))
+            points = [bridge.xy(node) for node in outlines[0].nodes]
+            self.assertAlmostEqual(max(y for _, y in points), 810)
+            # Each slab is level: its tip is 10 below the top on both sides.
+            tips = sorted(x for x, y in points if abs(y - 800) < 1e-6)
+            self.assertEqual(len(tips), 2)
+            self.assertAlmostEqual(min(top) - tips[0], tips[1] - max(top), places=5)
+            self.assertGreater(min(top) - tips[0], 15)
+
+    def test_cut_snap_is_only_for_line_ends_and_flat_apexes(self):
         cut = bridge.CUT_ALIGNMENT
         self.assertEqual(bridge.stroke_component_options({'alignment': cut}, 'left'), (cut, False))
         self.assertEqual(bridge.stroke_component_options({'alignment': cut}, 'cap')[0], 0)
@@ -579,6 +619,13 @@ class BridgeTests(unittest.TestCase):
                          [True, False, True])
         path.closed = True
         self.assertFalse(bridge.stroke_component_can_cut(path, 0))
+        apex = [(0, 0), (200, 600), (220, 600), (420, 0)]
+        for points, inner in ((apex, True),
+                              (apex[:3] + [(420, 1200)], False),  # a jog, not an apex
+                              ([(0, 0), (200, 600), (600, 600), (800, 0)], False)):
+            path = Path([Node(*point) for point in points])
+            self.assertEqual([bridge.stroke_component_can_cut(path, i) for i in range(4)],
+                             [True, inner, inner, True])
 
     def test_cap_tangent_turns_the_side_handle_and_keeps_its_length(self):
         path = self.falling_stroke()
