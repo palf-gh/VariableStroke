@@ -6,7 +6,7 @@ import threading
 import time
 
 from glyphs_bridge import (CONVERSION_STATS, OUTLINE_KEY, _plist_digest, drop_empty_segments,
-                           generated_paths, xy)
+                           _ink_area, generated_paths, node_contour, xy)
 
 
 def _pathops():
@@ -155,16 +155,30 @@ def union_preview_fills(layer, plan, applied=False):
     return True
 
 
-def union_layer_outlines(layer):
+def _to_unite(shapes, everything):
+    """The indices of this plugin's outlines; with `everything`, of every closed
+    path, provided the layer holds such an outline at all."""
+    from GlyphsApp import GSPath
+    paths = [i for i, shape in enumerate(shapes) if isinstance(shape, GSPath)]
+    outlines = [i for i in paths if shapes[i].attributes.get(OUTLINE_KEY)]
+    if everything and outlines:
+        return [i for i in paths if shapes[i].closed or i in outlines]
+    return outlines
+
+
+def union_layer_outlines(layer, everything=False):
     """Replace this plugin's overlapping outlines with a PathOps union.
 
     The export filter calls this on throwaway export layers only. On any
     failure it leaves the original paths in place so the user can still export
     with Glyphs' Remove Overlap setting disabled.
+
+    `everything`: unite all closed paths. Once Glyphs has removed overlaps, a
+    stroke it merged with a component has lost its mark while its counter kept
+    it; united without the stroke, the counter would turn into ink.
     """
-    from GlyphsApp import GSPath
-    paths = [shape for shape in layer.shapes
-             if isinstance(shape, GSPath) and shape.attributes.get(OUTLINE_KEY)]
+    shapes = list(layer.shapes)
+    paths = [shapes[i] for i in _to_unite(shapes, everything)]
     if len(paths) < 2:
         return 0
     try:
@@ -218,20 +232,18 @@ def _finish_steps(before, after, outlines):
     return None
 
 
-def finish_layer_outlines(layer, drop_empty=False, merge=True):
+def finish_layer_outlines(layer, drop_empty=False, merge=True, everything=False):
     """Make this plugin's outlines on a throwaway export layer ready for the
     font: without segments of no length (`drop_empty`, see drop_empty_segments)
-    and united (`merge`, see union_layer_outlines). The result is kept for the
+    and united (`merge`, `everything`, see union_layer_outlines). The result is kept for the
     next export of the same outlines. Returns whether it was."""
-    from GlyphsApp import GSPath
     started = time.perf_counter()
     shapes = list(layer.shapes)
-    outlines = {i for i, shape in enumerate(shapes)
-                if isinstance(shape, GSPath) and shape.attributes.get(OUTLINE_KEY)}
+    outlines = set(_to_unite(shapes, everything and merge))
     if not outlines or not (drop_empty or merge and len(outlines) > 1):
         return False
     digests = tuple(_outline_key(shapes[i]) for i in sorted(outlines))
-    key = None if None in digests else (bool(drop_empty), bool(merge), digests)
+    key = None if None in digests else (bool(drop_empty), bool(merge), bool(everything), digests)
     with _FINISHED_LOCK:
         found = _FINISHED.get(key)
         if found is not None:
@@ -253,7 +265,7 @@ def finish_layer_outlines(layer, drop_empty=False, merge=True):
         if drop_empty:
             drop_empty_segments(layer)
         if merge:
-            union_layer_outlines(layer)
+            union_layer_outlines(layer, everything)
         steps = None if key is None else _finish_steps(shapes, list(layer.shapes), outlines)
         if steps is not None:
             places = {index: ordinal for ordinal, index in enumerate(sorted(outlines))}
@@ -267,3 +279,97 @@ def finish_layer_outlines(layer, drop_empty=False, merge=True):
         CONVERSION_STATS['finished reused'] += int(found is not None)
         CONVERSION_STATS['finished seconds'] += time.perf_counter() - started
     return found is not None
+
+
+def _polygon(contour):
+    """A contour as points, its curves in short steps, and its bounds."""
+    points = []
+    for kind, segment in contour:
+        points.append(segment[0])
+        if kind == 'cubic':
+            a, b, c, d = segment
+            for step in range(1, 6):
+                t = step / 6.0
+                u = 1.0 - t
+                points.append(tuple(u*u*u * a[k] + 3*u*u*t * b[k] + 3*u*t*t * c[k] + t*t*t * d[k]
+                                    for k in (0, 1)))
+    xs, ys = zip(*points)
+    return points, (min(xs), min(ys), max(xs), max(ys))
+
+
+def _contains(points, x, y):
+    inside = False
+    ax, ay = points[-1]
+    for bx, by in points:
+        if (ay > y) != (by > y) and x < (bx - ax) * (y - ay) / (by - ay) + ax:
+            inside = not inside
+        ax, ay = bx, by
+    return inside
+
+
+def _edges_in(points, box):
+    left, bottom, right, top = box
+    a = points[-1]
+    for b in points:
+        if not (a[0] < left and b[0] < left or a[0] > right and b[0] > right or
+                a[1] < bottom and b[1] < bottom or a[1] > top and b[1] > top):
+            yield a, b
+        a = b
+
+
+def _connected(first, second):
+    """Whether one contour crosses, touches or contains the other."""
+    (p, a), (q, b) = first, second
+    box = (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+    if box[0] > box[2] or box[1] > box[3]:
+        return False
+    if _contains(q, *p[0]) or _contains(p, *q[0]):
+        return True
+
+    def side(o, d, r):
+        return (d[0] - o[0]) * (r[1] - o[1]) - (d[1] - o[1]) * (r[0] - o[0])
+    others = list(_edges_in(q, box))
+    for s, e in _edges_in(p, box):
+        for u, v in others:
+            if max(u[0], v[0]) < min(s[0], e[0]) or min(u[0], v[0]) > max(s[0], e[0]) or \
+                    max(u[1], v[1]) < min(s[1], e[1]) or min(u[1], v[1]) > max(s[1], e[1]):
+                continue
+            if side(s, e, u) * side(s, e, v) <= 0 and side(u, v, s) * side(u, v, e) <= 0:
+                return True
+    return False
+
+
+def orient_for_font(layer):
+    """Turn the paths of a finished static export layer as PostScript expects:
+    outer contours counter-clockwise, counters clockwise.
+
+    The outlines run clockwise until Glyphs has removed overlaps (see
+    _ink_clockwise). The autohinter that follows takes the left side of a
+    contour for ink, so it would hint the white between the stems instead.
+    Contours that meet or contain each other turn together, which leaves the
+    filled area as it is even where an overlap remains. Returns how many turned.
+    """
+    paths = [path for path in layer.paths if path.closed]
+    contours = [node_contour(path) for path in paths]
+    found = [(path, contour, _ink_area([contour]))
+             for path, contour in zip(paths, contours) if contour]
+    if not any(area < 0 for _, _, area in found):
+        return 0
+    groups = [[item] for item in found]
+    if any(area > 0 for _, _, area in found):
+        polygons = [_polygon(contour) for _, contour, _ in found]
+        owner = list(range(len(found)))
+        for i in range(len(found)):
+            for j in range(i):
+                if owner[i] != owner[j] and _connected(polygons[i], polygons[j]):
+                    old, new = owner[i], owner[j]
+                    owner = [new if value == old else value for value in owner]
+        groups = [[item for item, value in zip(found, owner) if value == group]
+                  for group in sorted(set(owner))]
+    turned = 0
+    for group in groups:
+        if sum(area for _, _, area in group) < 0:
+            for path, _, _ in group:
+                path.reverse()
+                turned += 1
+    return turned

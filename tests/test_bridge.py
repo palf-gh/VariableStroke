@@ -2671,6 +2671,31 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(layer.paths), 1)
         self.assertTrue(layer.paths[0].attributes.get(bridge.OUTLINE_KEY))
 
+    def test_static_export_turns_outlines_as_postscript_expects(self):
+        from outline_union import orient_for_font
+
+        def box(x0, y0, x1, y1, clockwise=True):
+            points = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+            return Path([Node(x, y) for x, y in (points if clockwise else points[::-1])],
+                        closed=True)
+        signs = lambda layer: [bridge._path_area(path) > 0 for path in layer.paths]
+        # A stroke with a counter, beside a part that already runs the right way.
+        layer = Layer([box(0, 0, 100, 100), box(20, 20, 80, 80, False), box(200, 0, 300, 100, False)])
+        self.assertEqual(orient_for_font(layer), 2)
+        self.assertEqual(signs(layer), [True, False, True])
+        self.assertEqual(orient_for_font(layer), 0)
+        # Ink left overlapping turns with what it meets: it must not become a hole.
+        for over in (box(20, 20, 80, 80), box(50, 50, 150, 80), box(-20, 40, 120, 60)):
+            layer = Layer([box(0, 0, 100, 100), over, box(5, 5, 10, 10, False)])
+            self.assertEqual(orient_for_font(layer), 3)
+            self.assertEqual(signs(layer), [True, True, False])
+        # A cross: neither holds a corner of the other.
+        layer = Layer([box(0, 40, 100, 60), box(40, 0, 60, 90, False)])
+        self.assertIn(orient_for_font(layer), (0, 2))
+        # Open paths are not outlines.
+        line = Path([Node(0, 0), Node(0, 9), Node(9, 9)])
+        self.assertEqual(orient_for_font(Layer([line])), 0)
+
     def test_finished_outlines_are_reused_until_an_outline_changes(self):
         from unittest.mock import patch
         import outline_union
@@ -2694,7 +2719,7 @@ class BridgeTests(unittest.TestCase):
         plain.attributes = {}
         united = []
 
-        def union(layer):
+        def union(layer, everything=False):
             # As union_layer_outlines: the outlines go, their union comes last.
             united.append(layer)
             xs, ys = zip(*(bridge.xy(node) for path in layer.shapes if path is not plain
@@ -2866,6 +2891,34 @@ class BridgeTests(unittest.TestCase):
         areas = [bridge._path_area(path) for path in layer.paths]
         self.assertTrue(any(area > 0 for area in areas))
         self.assertTrue(any(area < 0 for area in areas))
+
+    def test_counter_stays_open_when_its_stroke_lost_the_mark(self):
+        # Glyphs merged the stroke around the counter with a component: only the
+        # counter is still marked as this plugin's outline.
+        from outline_union import _pathops, finish_layer_outlines, orient_for_font
+        try:
+            _pathops()
+        except ImportError:
+            self.skipTest('Skia PathOps binary is unavailable on this platform')
+
+        def box(x0, y0, x1, y1, marked, clockwise=True):
+            points = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+            path = Path([Node(x, y) for x, y in (points if clockwise else points[::-1])],
+                        closed=True)
+            path.attributes = {bridge.OUTLINE_KEY: True} if marked else {}
+            return path
+        scrap = box(190, 90, 200, 110, False)  # left over inside the stroke
+        layer = Layer([scrap, box(0, 0, 200, 200, False), box(50, 50, 150, 150, True, False),
+                       box(300, 0, 400, 200, True)])
+        finish_layer_outlines(layer, drop_empty=True, everything=True)
+        orient_for_font(layer)
+        self.assertEqual(sorted(round(bridge._path_area(path)) for path in layer.paths),
+                         [-10000, 20000, 40000])
+        # A glyph without strokes is left alone.
+        plain = [box(0, 0, 100, 100, False), box(50, 50, 150, 150, False)]
+        layer = Layer(list(plain))
+        self.assertFalse(finish_layer_outlines(layer, drop_empty=True, everything=True))
+        self.assertEqual(list(layer.shapes), plain)
 
     def test_open_cubic(self):
         path = Path([Node(0, 0), Node(0, 50, 'offcurve'),

@@ -8,7 +8,7 @@ from GlyphsApp.plugins import FilterWithoutDialog
 from glyphs_bridge import (convert_layer, convert_glyph, convert_glyph_cached,
                            master_incompatibilities, describe_incompatibility,
                            is_outline, CONVERSION_STATS)
-from outline_union import finish_layer_outlines
+from outline_union import finish_layer_outlines, orient_for_font
 from export_settings import remove_overlap_enabled
 import compatible_quadratic
 
@@ -86,7 +86,11 @@ class VariableStrokeExport(FilterWithoutDialog):
             # there would change each master's contours on its own, and their
             # segments of no length keep the masters compatible.
             if not inEditView and not _is_master_layer(layer):
-                finish_layer_outlines(layer, drop_empty=True, merge=remove_overlap_enabled())
+                # Components are paths by now, and may have been merged with strokes.
+                finish_layer_outlines(layer, drop_empty=True, merge=remove_overlap_enabled(),
+                                      everything=True)
+                # Glyphs has removed overlaps by now and hints the layer next.
+                orient_for_font(layer)
 
     @objc.signature(b'v@:@@')
     def processFont_withArguments_(self, font, arguments):
