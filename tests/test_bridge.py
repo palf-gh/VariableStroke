@@ -564,6 +564,60 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(bridge.fit_cap_on_cut(
             ball, (0, 0), (40, 0), ('line', [(0, 0), (9, 500)]), ('line', [(40, 0), (60, 500)])))
 
+    def test_ball_cap_carries_on_the_bend_of_the_stroke(self):
+        from unittest.mock import patch
+        import variable_stroke_core as core
+
+        def place(outline, node, point):
+            node.position.x, node.position.y = point
+        off, curve = fake.OFFCURVE, fake.CURVE
+        # The outer edge of a c's terminal running into a ball of radius 59.
+        ball = [((0, 0), curve), ((-32, 0), off), ((-59, -27), off), ((-59, -59), curve),
+                ((-59, -91), off), ((-32, -118), off), ((0, -118), curve)]
+        edge = [((140, -110), curve), ((140, -50), off), ((66, 0), off)]
+        for mirror in (1, -1):
+            for backwards in (False, True):
+                points = [((x * mirror, y), kind) for (x, y), kind in edge + ball]
+                points.append(((20 * mirror, -60), 'line'))
+                nodes = [Node(*point, kind) for point, kind in points]
+                stroke = {nodes[0], nodes[-1]}
+                if backwards:
+                    nodes.reverse()
+                outline = Path(list(nodes), closed=True)
+                before = [bridge.xy(node) for node in nodes]
+                with patch.object(bridge, '_set_splice_handle', side_effect=place):
+                    bridge._ease_cap_joints(outline, stroke, 42)
+                self.assertEqual(outline.nodes, nodes)
+                if backwards:
+                    nodes, before = nodes[::-1], before[::-1]
+                after = [bridge.xy(node) for node in nodes]
+                self.assertEqual(after[0], before[0])
+                self.assertEqual(after[6:], before[6:])
+                bends = [abs(core._cubic_curvature(piece, t)) for piece, t in (
+                    (before[:4], 1), (before[3:7], 0), (after[:4], 1), (after[3:7], 0))]
+                self.assertLess(bends[0], 0.5 * bends[1])
+                self.assertGreater(bends[2], 0.59 * bends[3])
+                for i in range(1, 10):  # what is left of the ball is still the ball
+                    self.assertAlmostEqual(math.dist(bridge.cubic(*after[3:7], i / 10),
+                                                     (0, -59)), 59, delta=0.5)
+                for i in range(1, 20):
+                    point = bridge.cubic(*after[:4], i / 20)
+                    self.assertLess(min(math.dist(point, bridge.cubic(*piece, k / 200))
+                                        for piece in (before[:4], before[3:7])
+                                        for k in range(201)), 42 / 4)
+
+    def test_only_a_smooth_joint_in_one_bend_is_eased(self):
+        ease = __import__('variable_stroke_core').ease_round_joint
+        edge = ((140, -110), (140, -50), (66, 0), (0, 0))
+        arc = ((0, 0), (-32, 0), (-59, -27), (-59, -59))
+        self.assertIsNotNone(ease(edge, arc, 42))
+        flip = tuple((x, -y) for x, y in arc)
+        self.assertIsNone(ease(edge, flip, 42))  # bends the other way
+        turned = tuple((-y, x) for x, y in arc)
+        self.assertIsNone(ease(edge, turned, 42))  # a corner
+        same = tuple((-x, y) for x, y in arc[::-1])
+        self.assertIsNone(ease(same, arc, 42))  # one circle already
+
     def test_part_on_the_cut_takes_the_place_of_the_corner_at_both_sides(self):
         from unittest.mock import patch
 

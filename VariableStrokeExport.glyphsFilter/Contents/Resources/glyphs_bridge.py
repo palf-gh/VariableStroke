@@ -13,6 +13,7 @@ from variable_stroke_core import (outline_curves, joined_outline, contour_crossi
                                   _area, _flat_piece, _reverse, _piece_tangent, _piece_point,
                                   move_outline_vertices, shear_outline_vertices, settle_ribbon,
                                   aim_cap_handles, limit_cap_handles, offset_cap_handles,
+                                  ease_round_joint,
                                   cap_side_handle, length,
                                   cubic, cubic_derivative, nib_edges, _Modulation, _ribbon_hit,
                                   _RIBBON_SAMPLE_STEPS,
@@ -4387,6 +4388,36 @@ def _smooth_component_connections(outline, original_nodes, segments=(), stroke_e
         _set_splice_handle(outline, handle, position)
 
 
+def _ease_cap_joints(outline, stroke_nodes, width):
+    """Where a cap such as a ball carries on the bend of the stroke, run the
+    stroke's edge into it evenly. The nodes stay the same in number and kind."""
+    nodes = list(outline.nodes)
+    on_curve = [i for i, node in enumerate(nodes) if node.type != OFFCURVE]
+    joints = []
+    for ordinal, index in enumerate(on_curve):
+        if nodes[index] in stroke_nodes:
+            continue
+        beside = (on_curve[ordinal - 1], on_curve[(ordinal + 1) % len(on_curve)])
+        sides = [nodes[i] in stroke_nodes for i in beside]
+        if sides[0] != sides[1]:
+            joints.append((index, -1 if sides[0] else 1))
+    for index, step in joints:
+        def piece(direction):
+            found = [nodes[(index + direction * i) % len(nodes)] for i in range(4)]
+            kinds = [node.type == OFFCURVE for node in found]
+            return found if kinds == [False, True, True, False] else None
+        edge, arc = piece(step), piece(-step)
+        if edge is None or arc is None:
+            continue
+        edge = edge[::-1]
+        eased = ease_round_joint(tuple(map(xy, edge)), tuple(map(xy, arc)), width)
+        if eased is None:
+            continue
+        for node, point in list(zip(edge, eased[0]))[1:] + list(zip(arc, eased[1]))[1:3]:
+            _set_splice_handle(outline, node, point)
+        nodes[index].smooth = True
+
+
 def _line_crossing(p, d, q, e):
     """How far along `d` from p and along `e` from q the two lines meet."""
     det = d[0] * e[1] - d[1] * e[0]
@@ -4747,6 +4778,10 @@ def _decompose_stroke_component(layer, spec, outline, first, second):
     # Both corner slots use the same horizontal convention in the inspector.
     hint.scale = (-x, y) if second is None else (x, y)
     smooth = flag(spec.get('smooth'))
+    ease = second is not None and not smooth and alignment != 4
+    if ease:
+        stroke_nodes = set(outline.nodes) - {first, second}
+        width = length(sub(xy(second), xy(first)))
     original_nodes = list(outline.nodes) if smooth else ()
     stroke_edges = _stroke_edges_before_component(original_nodes) if smooth else None
     layer.hints.append(hint)
@@ -4755,6 +4790,8 @@ def _decompose_stroke_component(layer, spec, outline, first, second):
             if smooth:
                 _smooth_component_connections(outline, set(original_nodes),
                                               spec.get('_splice_segments', ()), stroke_edges)
+            elif ease:
+                _ease_cap_joints(outline, stroke_nodes, width)
         else:
             print('Variable Stroke: could not apply %s' % name)
     finally:

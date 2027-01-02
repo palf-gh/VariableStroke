@@ -3143,6 +3143,109 @@ def _cubic_interval(controls, t0, t1):
             sub(p3, mul(cubic_derivative(*controls, t1), span)), p3)
 
 
+def _cubic_curvature(controls, t):
+    p0, p1, p2, p3 = controls
+    d = cubic_derivative(*controls, t)
+    a = 6*(1-t)
+    b = 6*t
+    x = (p2[0]-2*p1[0]+p0[0])*a + (p3[0]-2*p2[0]+p1[0])*b
+    y = (p2[1]-2*p1[1]+p0[1])*a + (p3[1]-2*p2[1]+p1[1])*b
+    speed = length(d)
+    return (d[0]*y-d[1]*x)/speed**3 if speed > EPS else 0.0
+
+
+_ROUND_JOINT_TURN = math.sin(math.radians(20.0))  # a sharper joint is a drawn corner
+
+
+def ease_round_joint(edge, arc, width):
+    """Let a stroke edge run into a tighter arc, such as a ball terminal, without
+    the sudden change of curvature that shows as a dent where they meet.
+
+    `edge` is a cubic that ends where the cubic `arc` starts. Returns both again:
+    the joint slides along the arc, whose remainder keeps its exact shape, and the
+    edge keeps its far end and direction there. None where the two do not meet
+    smoothly in one bend, or already agree."""
+    origin = edge[3]
+    shifted = [tuple((round(p[0]-origin[0], 3), round(p[1]-origin[1], 3)) for p in piece)
+               for piece in (edge, arc)]
+    eased = _ease_round_joint(shifted[0], shifted[1], round(width, 2))
+    if eased is None:
+        return None
+    return tuple(tuple(add(p, origin) for p in piece) for piece in eased)
+
+
+@lru_cache(maxsize=2048)
+def _ease_round_joint(edge, arc, width):
+    start, leaving = edge[0], sub(edge[1], edge[0])
+    arriving, onward = sub(edge[3], edge[2]), sub(arc[1], arc[0])
+    if width < EPS or min(length(leaving), length(arriving), length(onward)) < 1e-3:
+        return None
+    a, b = unit(arriving), unit(onward)
+    if _dot(a, b) <= 0 or abs(a[0]*b[1]-a[1]*b[0]) > _ROUND_JOINT_TURN:
+        return None
+    before, after = _cubic_curvature(edge, 1.0), _cubic_curvature(arc, 0.0)
+    if before*after <= 0 or abs(before) > 0.9*abs(after):
+        return None
+    out, bend = unit(leaving), _cubic_curvature(arc, 0.5)
+    if bend*after <= 0:
+        return None
+    radius, far_bend = 1/abs(bend), _cubic_curvature(edge, 0.0)
+    drawn = [cubic(*edge, i/24) for i in range(25)]
+    best = [math.inf, None, None]
+
+    def attempt(t, rest, reach, share):
+        joint = rest[0]
+        way = unit(sub(rest[1], joint))
+        arm = way[0]*out[1]-way[1]*out[0]
+        if abs(arm) < 1e-3:
+            return
+        chord = length(sub(joint, start))
+        back = reach*chord
+        gap = sub(start, joint)
+        ahead = (1.5*share*_cubic_curvature(rest, 0.0)*back*back
+                 - (way[0]*gap[1]-way[1]*gap[0]))/arm
+        if not 0.05*chord < ahead < 1.2*chord:
+            return
+        new = (start, add(start, mul(out, ahead)), sub(joint, mul(way, back)), joint)
+        points = [cubic(*new, i/16) for i in range(17)]
+        bends = [_cubic_curvature(new, i/16) for i in range(17)]
+        # An even change of curvature, at the far end as before, near the edge
+        # as drawn, and arriving with the curvature of the arc.
+        score = 6*(1-share)**2 + ((bends[0]-far_bend)*radius)**2
+        for i in range(16):
+            score += ((bends[i+1]-bends[i])**2 * radius**3
+                      / max(length(sub(points[i+1], points[i])), 1e-6))
+            if score >= best[0]:
+                return
+        line = drawn + [cubic(*arc, t*i/6) for i in range(1, 7)]
+        near = points[2:-1:2]
+        for p in near:
+            drift = min(_point_segment_distance(p, line[j], line[j+1])
+                        for j in range(len(line)-1))
+            score += 900*(drift/width)**2/len(near)
+            if score >= best[0]:
+                return
+        best[:] = score, (t, reach, share), (new, rest)
+
+    for i in range(1, 10):
+        rest = _cubic_interval(arc, i/10, 1.0)
+        for j in range(2, 16):
+            for share in (1.0, 0.8, 0.6):
+                attempt(i/10, rest, j/20, share)
+    if best[1] is None:
+        return None
+    step, stretch = 0.05, 0.025
+    for _ in range(3):
+        t, reach, share = best[1]
+        for i in (-1, 0, 1):
+            if 0.03 < t+i*step < 0.95:
+                rest = _cubic_interval(arc, t+i*step, 1.0)
+                for j in (-1, 0, 1):
+                    attempt(t+i*step, rest, reach+j*stretch, share)
+        step, stretch = step/2, stretch/2
+    return best[2]
+
+
 def _bend_curve_endpoint(controls, at_end, target):
     """Keep a requested cut when an exact cubic continuation turns away from it.
 
